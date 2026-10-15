@@ -604,6 +604,27 @@ const DIM_FIELD = {
 function renderAllocation(d) {
   const rows = d.allocation[state.allocationDim] || [];
   $("#alloc-sub").textContent = `${rows.length} ${DIM_LABEL[state.allocationDim]} groups`;
+  $("#alloc-performance-dim").textContent = DIM_LABEL[state.allocationDim];
+  const field = DIM_FIELD[state.allocationDim];
+  const performanceRows = rows.map((row) => {
+    const positions = d.positions.filter((p) => (p[field] || "Unclassified") === row.key);
+    const costBasis = positions.reduce((sum, p) => sum + p.market_value - p.unrealized_pnl, 0);
+    const pnl = row.unrealized_pnl || 0;
+    return {
+      label: row.label,
+      unrealized_pnl: pnl,
+      unrealized_pnl_pct: costBasis ? (pnl / costBasis) * 100 : 0,
+    };
+  });
+  const gainCount = performanceRows.filter((r) => r.unrealized_pnl >= 0).length;
+  $("#alloc-performance-sub").textContent =
+    `${gainCount} in profit · ${performanceRows.length - gainCount} in loss · unrealized P&L`;
+  divergingBarsV(showChartView("#alloc-performance-chart"), {
+    rows: performanceRows,
+    labelKey: "label",
+    currency: state.currency,
+    ariaLabel: `Unrealized performance by ${DIM_LABEL[state.allocationDim]}`,
+  });
 
   if (state.views.alloc === "table") {
     renderTableView("#alloc-chart", ["Group", "Value", "Weight", "Holdings"],

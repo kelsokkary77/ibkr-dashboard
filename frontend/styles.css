@@ -345,6 +345,7 @@ button.primary:hover:not(:disabled) { filter: brightness(1.08); background: var(
 /* ------------------------------------------------------------------ charts */
 
 .chart { position: relative; width: 100%; }
+.alloc-performance-title { margin: 20px 0 2px; font-size: 0.95rem; }
 .chart svg { display: block; width: 100%; overflow: visible; }
 
 /* A vertical bar chart with too many columns to stay legible at the card's
