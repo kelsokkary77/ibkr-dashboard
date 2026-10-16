@@ -444,7 +444,7 @@ button.primary:hover:not(:disabled) { filter: brightness(1.08); background: var(
 .overlay[hidden] { display: none; }
 .overlay-panel {
   width: 100%;
-  max-width: 560px;
+  max-width: 640px;
   background: var(--surface-1);
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -469,6 +469,28 @@ button.primary:hover:not(:disabled) { filter: brightness(1.08); background: var(
 .overlay-panel .close:hover { color: var(--text-primary); background: var(--surface-sunken); }
 .overlay-panel .sub { margin: 0 0 12px; font-size: 12px; color: var(--text-muted); }
 .overlay-panel .table-scroll { max-height: 50vh; margin: 0; padding: 0; }
+
+/* Drill-down performance line: the group's holdings repriced over time, above
+   the holdings table that spells out which names are in it. */
+.drilldown-perf {
+  margin: 0 0 16px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--grid);
+}
+.drilldown-perf[hidden] { display: none; }
+.drilldown-perf .perf-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-bottom: 6px;
+}
+.drilldown-perf h4 { margin: 0; font-size: 0.9rem; font-weight: 600; }
+.drilldown-perf .filters { margin: 0; }
+.drilldown-perf .sub { margin: 0 0 8px; }
+.drilldown-perf .sub.note { margin: 8px 0 0; }
+.drilldown-perf .sub.note:empty { display: none; }
 
 /* ------------------------------------------------------------------ tables */
 

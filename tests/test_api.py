@@ -166,6 +166,37 @@ def test_benchmarks_route_reports_a_fetch_failure_as_a_warning(client, monkeypat
     assert body["series"]["SPY"] == []
 
 
+# ------------------------------------------------------- allocation series
+
+
+def test_allocation_series_reprices_a_group(client, monkeypatch):
+    from backend.providers import prices as prices_provider
+
+    monkeypatch.setattr(
+        prices_provider,
+        "fetch_daily_closes",
+        lambda ticker, days: [
+            {"as_of": "2000-01-01", "close": 10.0},
+            {"as_of": "2000-01-02", "close": 11.0},
+        ],
+    )
+    client.post("/api/sync")
+    body = client.get("/api/allocation/series?dim=by_currency&key=USD").json()
+    assert body["dim"] == "by_currency" and body["key"] == "USD"
+    assert len(body["points"]) == 2
+    assert body["end_value"] > 0
+
+
+def test_allocation_series_rejects_an_unknown_dimension(client, monkeypatch):
+    client.post("/api/sync")
+    body = client.get("/api/allocation/series?dim=by_astrology&key=Leo").json()
+    assert "Unknown allocation dimension" in body["error"]
+
+
+def test_allocation_series_validates_the_window(client):
+    assert client.get("/api/allocation/series?dim=by_sector&key=X&days=0").status_code == 422
+
+
 # ------------------------------------------------------------ service layer
 
 

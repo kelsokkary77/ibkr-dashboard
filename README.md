@@ -16,7 +16,7 @@ and never places orders — every IBKR call it makes is read-only.
 |---|---|
 | **Hero + tiles** | Net liquidation value, day change, cash, securities, unrealized and realized P&L, top-5 weight, max drawdown |
 | **NAV chart** | Net liquidation over time, with crosshair, tooltip, 1W/1M/3M/6M/YTD/1Y/2Y/All ranges, and an optional overlay comparing your % return against the S&P 500 (SPY) and Nasdaq-100 (QQQ) over the same range |
-| **Allocation** | Market value by asset class, sector, security type, currency or country — click a bar to see the holdings behind it |
+| **Allocation** | Market value by asset class, sector, security type, currency or country — click a bar to see the holdings behind it and how they performed |
 | **Holdings by market value** | Every open position as a column, largest first — scrolls sideways rather than shrinking bars once there are too many to stay legible |
 | **Position weight** | Donut of every holding's share of the book — no top-N, no "Other" bucket |
 | **Sector allocation** | Donut of market value by real sector (Technology, Healthcare, ...), covering every position — click a slice or legend entry to see the holdings in it |
@@ -340,7 +340,10 @@ build step needed. Ticker punctuation is normalized, so `"BRK.B"`,
 
 Click any sector (or any other Allocation group — currency, country, asset
 class) to see the holdings inside it, with each one's share of that group
-and of the whole book.
+and of the whole book. The same panel draws how that group's holdings moved
+over time (1M to 2Y), from daily closes fetched once a day and cached in
+SQLite — repriced from today's quantities, so it answers "how did the names I
+own now behave", not "what was my account worth then".
 
 ---
 
@@ -357,6 +360,7 @@ The frontend is just a client of these. Everything returns JSON.
 | `GET` | `/api/positions` | Positions with portfolio weights |
 | `GET` | `/api/nav` | NAV series plus return, volatility, drawdown |
 | `GET` | `/api/allocation` | Asset class, sector, currency, country |
+| `GET` | `/api/allocation/series` | One group's holdings repriced over time. `?dim=`, `?key=`, `?days=` |
 | `GET` | `/api/trades` | Trades and monthly activity. `?limit=` |
 | `GET` | `/api/benchmarks` | S&P 500 / Nasdaq daily closes for the NAV comparison overlay. `?symbols=`, `?refresh=` |
 
@@ -380,10 +384,11 @@ ibkr_dashboard/
 │   │   ├── demo.py      Offline sample portfolio
 │   │   ├── flex.py      Flex Web Service (XML, two-step polling)
 │   │   ├── cpapi.py     Client Portal Web API (local gateway)
-│   │   └── benchmarks.py  S&P 500 / Nasdaq daily closes (Yahoo Finance, no key)
+│   │   ├── benchmarks.py  S&P 500 / Nasdaq daily closes (Yahoo Finance, no key)
+│   │   └── prices.py    Daily closes for held securities (Yahoo Finance, no key)
 │   ├── analytics.py     Allocation, concentration, drawdown, activity
 │   ├── sector_map.py    Built-in ticker -> sector lookup (see below)
-│   ├── store.py         SQLite snapshot cache + NAV history
+│   ├── store.py         SQLite cache: snapshots, NAV history, price history
 │   ├── service.py       Sync orchestration
 │   └── main.py          FastAPI routes
 ├── frontend/            index.html, app.js, charts.js, styles.css

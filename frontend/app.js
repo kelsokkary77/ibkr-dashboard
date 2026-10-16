@@ -9,6 +9,10 @@ const state = {
   allocationDim: "by_asset_class",
   positionSort: { key: "market_value", dir: "desc" },
   views: {}, // chartId -> "chart" | "table"
+  // Which subcategory's drill-down is open, if any, and how far back its
+  // performance line is drawn. Null whenever the overlay is closed.
+  drilldown: null,
+  perfRequest: 0, // increments per fetch, so a slow reply can be ignored
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -765,13 +769,20 @@ function positionsForGroup(dim, key) {
  * leaving the dashboard. Groups with no positions (e.g. a pure cash slice
  * in the asset-class view) say so plainly rather than showing an empty table. */
 function openGroupDrilldown(dim, row) {
-  const rows = positionsForGroup(dim, row.key ?? row.label);
+  const key = row.key ?? row.label;
+  const rows = positionsForGroup(dim, key);
   const overlay = $("#drilldown-overlay");
   $("#drilldown-title").textContent = row.label;
 
+  // The performance line is tied to a real allocation group; a cash-only
+  // slice has no holdings to reprice, so it gets no chart at all.
+  state.drilldown = DIM_FIELD[dim] ? { dim, key, label: row.label, days: 183 } : null;
+
   if (!rows.length) {
+    state.drilldown = null; // a cash slice has no holdings to reprice
     $("#drilldown-sub").textContent = `${fmt.currency(row.value, state.currency)} · not tied to individual holdings.`;
     $("#drilldown-table").innerHTML = `<p class="empty">No open positions in this group -- likely a cash balance.</p>`;
+    renderGroupPerformance();
     overlay.hidden = false;
     return;
   }
@@ -794,10 +805,99 @@ function openGroupDrilldown(dim, row) {
       .join("")}</tbody>
   </table>`;
   overlay.hidden = false;
+  renderGroupPerformance();
+}
+
+/* ------------------------------------------- subcategory performance line */
+
+const PERF_RANGE_LABELS = {
+  31: "1M",
+  92: "3M",
+  183: "6M",
+  366: "1Y",
+  731: "2Y",
+};
+
+/** How this subcategory's holdings moved over the chosen window.
+ *
+ * The prices are daily closes cached server-side, so the first look at a
+ * group waits on the network and every range switch after that does not. The
+ * fetch is stamped with a request id: opening another group (or closing the
+ * overlay) while one is in flight must not let the old reply draw itself over
+ * the new one.
+ */
+async function renderGroupPerformance() {
+  const box = $("#drilldown-perf");
+  const container = $("#drilldown-perf-chart");
+  const note = $("#drilldown-perf-note");
+  const dd = state.drilldown;
+
+  if (!dd) {
+    box.hidden = true;
+    teardown(container);
+    container.innerHTML = "";
+    return;
+  }
+
+  box.hidden = false;
+  $("#drilldown-perf-sub").textContent = `Loading ${PERF_RANGE_LABELS[dd.days] || ""} price history...`;
+  note.textContent = "";
+  teardown(container);
+  container.innerHTML = `<p class="empty">Loading price history...</p>`;
+
+  const token = ++state.perfRequest;
+  const params = new URLSearchParams({ dim: dd.dim, key: dd.key, days: String(dd.days) });
+  let body;
+  try {
+    const res = await fetch(`/api/allocation/series?${params}`);
+    body = await res.json();
+  } catch (err) {
+    if (token !== state.perfRequest) return;
+    container.innerHTML = `<p class="empty">Could not load price history.</p>`;
+    $("#drilldown-perf-sub").textContent = "";
+    note.textContent = String(err.message || err);
+    return;
+  }
+  if (token !== state.perfRequest) return; // a newer request took over
+
+  if (body.error) {
+    container.innerHTML = `<p class="empty">${escapeHtml(body.error)}</p>`;
+    $("#drilldown-perf-sub").textContent = "";
+    return;
+  }
+
+  if (!body.points || body.points.length < 2) {
+    container.innerHTML = `<p class="empty">No price history for this group yet.</p>`;
+    $("#drilldown-perf-sub").textContent =
+      body.total ? `${body.covered} of ${body.total} holdings priced` : "";
+    note.textContent = body.caveat || "";
+    return;
+  }
+
+  const range = PERF_RANGE_LABELS[dd.days] || `${dd.days} days`;
+  const covered = body.covered === body.total ? "" : ` · ${body.covered} of ${body.total} holdings priced`;
+  $("#drilldown-perf-sub").textContent =
+    `${fmt.currency(body.end_value, state.currency)} now · ${fmt.signedPct(body.return_pct)} over ${range}${covered}`;
+  note.textContent = body.caveat || "";
+
+  container.innerHTML = "";
+  lineChart(container, {
+    points: body.points,
+    xKey: "as_of",
+    yKey: "value",
+    height: 200,
+    currency: state.currency,
+    valueLabel: `${dd.label} value`,
+  });
 }
 
 function closeGroupDrilldown() {
   $("#drilldown-overlay").hidden = true;
+  // Drop the group and silence any reply still in flight, so reopening a
+  // different group never gets painted with the previous one's line.
+  state.drilldown = null;
+  state.perfRequest += 1;
+  renderGroupPerformance();
 }
 
 /** Same overlay as openGroupDrilldown, for a tile whose "group" is an
@@ -809,6 +909,9 @@ function openPositionListDrilldown(title, subtitle, rows) {
   const overlay = $("#drilldown-overlay");
   $("#drilldown-title").textContent = title;
   $("#drilldown-sub").textContent = subtitle;
+  // Not an allocation group: there is nothing to reprice, so no chart.
+  state.drilldown = null;
+  renderGroupPerformance();
 
   if (!rows.length) {
     $("#drilldown-table").innerHTML = `<p class="empty">No positions to show.</p>`;
@@ -1088,6 +1191,19 @@ function initControls() {
       state.allocationDim = btn.dataset.dim;
       $$("[data-dim]").forEach((b) => b.setAttribute("aria-pressed", String(b === btn)));
       renderAllocation(state.data);
+    });
+  });
+
+  // The drill-down's performance window: same idea as the NAV chart's range
+  // buttons, but a separate group so the two never fight over aria-pressed.
+  $$("[data-perf-days]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (!state.drilldown) return;
+      state.drilldown.days = Number(btn.dataset.perfDays);
+      $$("[data-perf-days]").forEach((b) =>
+        b.setAttribute("aria-pressed", String(b === btn)),
+      );
+      renderGroupPerformance();
     });
   });
 

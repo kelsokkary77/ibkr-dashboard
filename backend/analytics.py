@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
-from datetime import date
+from datetime import date, timedelta
 from typing import Any, Callable, Iterable
 
 from .models import NavPoint, PortfolioSnapshot, Position
@@ -126,6 +126,145 @@ def _reweight(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         row["weight_pct"] = round(abs(row["value"]) / total * 100.0, 4) if total else 0.0
     rows.sort(key=lambda r: abs(r["value"]), reverse=True)
     return rows
+
+
+# --------------------------------------------------- group performance series
+
+# Allocation dimension -> the Position attribute it groups on. Kept next to
+# ``allocation()`` so the drill-down can never disagree with the bar the user
+# actually clicked.
+ALLOCATION_FIELDS = {
+    "by_asset_class": "asset_class",
+    "by_sector": "sector",
+    "by_security_type": "security_type",
+    "by_currency": "currency",
+    "by_country": "country",
+}
+
+# The placeholder ``_bucket`` uses when a position has nothing in that field;
+# ``positions_in_group`` has to spell it the same way or a drill-down on
+# "Unclassified" would come back empty.
+GROUP_PLACEHOLDER = {"by_country": "Unknown"}
+
+
+def group_key(position: Position, dim: str) -> str:
+    """The bucket name one position falls under, matching ``allocation()``."""
+    field = ALLOCATION_FIELDS[dim]
+    value = getattr(position, field, "") or ""
+    return value or GROUP_PLACEHOLDER.get(dim, "Unclassified")
+
+
+def positions_in_group(
+    positions: Iterable[Position], dim: str, key: str
+) -> list[Position]:
+    if dim not in ALLOCATION_FIELDS:
+        return []
+    return [p for p in positions if group_key(p, dim) == key]
+
+
+def value_series_for_positions(
+    positions: list[Position],
+    series_by_symbol: dict[str, list[dict]],
+    days: int | None = None,
+) -> dict[str, Any]:
+    """Reprice one allocation group's holdings backwards through time.
+
+    Today's quantities are held fixed and only the price moves, so the line
+    answers "how did the shares I own now behave?" -- not "what did my account
+    happen to be worth", which would need a holdings history none of the IBKR
+    providers report. Every point is therefore a complete basket: the line
+    starts only once *every* covered holding has a price, rather than ramping
+    up as each one's history begins.
+
+    The last point is scaled to match the group's actual market value, so the
+    line ends on the same number the allocation bar shows instead of on the
+    small drift between a provider's mark and a Yahoo close.
+    """
+    usable: list[tuple[Position, list[dict]]] = []
+    missing: list[str] = []
+    for position in positions:
+        series = series_by_symbol.get(position.symbol) or []
+        if len(series) >= 2:
+            usable.append((position, sorted(series, key=lambda p: p["as_of"])))
+        else:
+            missing.append(position.symbol)
+
+    empty = {
+        "points": [],
+        "start_value": 0.0,
+        "end_value": 0.0,
+        "return_pct": 0.0,
+        "max_drawdown_pct": 0.0,
+        "covered": len(usable),
+        "total": len(positions),
+        "missing": missing,
+    }
+    if not usable:
+        return empty
+
+    # A complete basket from the first date on which every holding is priced.
+    start_date = max(series[0]["as_of"] for _, series in usable)
+    dates = sorted(
+        {
+            point["as_of"]
+            for _, series in usable
+            for point in series
+            if point["as_of"] >= start_date
+        }
+    )
+    if days and dates:
+        cutoff = (date.fromisoformat(dates[-1]) - timedelta(days=days)).isoformat()
+        dates = [d for d in dates if d >= cutoff]
+    if len(dates) < 2:
+        empty["missing"] = missing
+        return empty
+
+    cursors = [0] * len(usable)
+    values: list[float] = []
+    for day in dates:
+        total = 0.0
+        for i, (position, series) in enumerate(usable):
+            cursor = cursors[i]
+            while cursor + 1 < len(series) and series[cursor + 1]["as_of"] <= day:
+                cursor += 1
+            cursors[i] = cursor
+            if series[cursor]["as_of"] > day:
+                continue
+            total += (
+                position.quantity
+                * position.multiplier
+                * position.fx_rate_to_base
+                * series[cursor]["close"]
+            )
+        values.append(total)
+
+    # Anchor the end of the line to the group's real market value.
+    target = sum(p.market_value for p, _ in usable)
+    factor = (target / values[-1]) if values[-1] else 1.0
+    values = [v * factor for v in values]
+
+    peak = values[0]
+    max_dd = 0.0
+    for value in values:
+        peak = max(peak, value)
+        if peak:
+            max_dd = min(max_dd, value / peak - 1.0)
+
+    points = [
+        {"as_of": day, "value": round(value, 2)} for day, value in zip(dates, values)
+    ]
+    return {
+        "points": points,
+        "start_value": points[0]["value"],
+        "end_value": points[-1]["value"],
+        "return_pct": round((values[-1] / values[0] - 1.0) * 100.0, 4)
+        if values[0]
+        else 0.0,
+        "max_drawdown_pct": round(max_dd * 100.0, 4),
+        "covered": len(usable),
+        "total": len(positions),
+        "missing": missing,
+    }
 
 
 # ------------------------------------------------------------------- holdings

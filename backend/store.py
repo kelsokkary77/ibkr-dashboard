@@ -56,6 +56,27 @@ CREATE TABLE IF NOT EXISTS benchmark_history (
     fetched_at  TEXT    NOT NULL,
     PRIMARY KEY (symbol, as_of)
 );
+
+-- Daily closes for the securities actually held, keyed by the Yahoo ticker
+-- they were fetched under (IBKR reports a conid, not a Yahoo ticker).
+CREATE TABLE IF NOT EXISTS price_history (
+    ticker      TEXT    NOT NULL,
+    as_of       TEXT    NOT NULL,
+    close       REAL    NOT NULL,
+    fetched_at  TEXT    NOT NULL,
+    PRIMARY KEY (ticker, as_of)
+);
+
+-- Which Yahoo ticker an IBKR symbol resolved to, including the times nothing
+-- resolved -- without this, a delisted or unmapped holding would be re-guessed
+-- on every drill-down, turning one slow chart into a slow chart every time.
+CREATE TABLE IF NOT EXISTS price_symbol_map (
+    symbol      TEXT    PRIMARY KEY,
+    ticker      TEXT    NOT NULL DEFAULT '',
+    ok          INTEGER NOT NULL DEFAULT 1,
+    message     TEXT    NOT NULL DEFAULT '',
+    fetched_at  TEXT    NOT NULL
+);
 """
 
 
@@ -141,6 +162,34 @@ class SnapshotStore:
             )
         return len(rows)
 
+    def save_price_series(self, ticker: str, points: list[dict]) -> int:
+        if not points:
+            return 0
+        fetched_at = utcnow_iso()
+        rows = [(ticker, p["as_of"], p["close"], fetched_at) for p in points]
+        with self._connect() as conn:
+            conn.executemany(
+                "INSERT INTO price_history (ticker, as_of, close, fetched_at)"
+                " VALUES (?, ?, ?, ?)"
+                " ON CONFLICT(ticker, as_of) DO UPDATE SET"
+                "   close=excluded.close, fetched_at=excluded.fetched_at",
+                rows,
+            )
+        return len(rows)
+
+    def save_price_symbol(
+        self, symbol: str, ticker: str = "", ok: bool = True, message: str = ""
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO price_symbol_map (symbol, ticker, ok, message, fetched_at)"
+                " VALUES (?, ?, ?, ?, ?)"
+                " ON CONFLICT(symbol) DO UPDATE SET"
+                "   ticker=excluded.ticker, ok=excluded.ok,"
+                "   message=excluded.message, fetched_at=excluded.fetched_at",
+                (symbol, ticker, 1 if ok else 0, message[:500], utcnow_iso()),
+            )
+
     def log_sync(self, provider: str, ok: bool, message: str = "") -> None:
         with self._connect() as conn:
             conn.execute(
@@ -219,6 +268,47 @@ class SnapshotStore:
         ) as cur:
             row = cur.fetchone()
         return row["latest"] if row and row["latest"] else None
+
+    def price_series(self, ticker: str) -> list[dict]:
+        with self._connect() as conn, closing(
+            conn.execute(
+                "SELECT as_of, close FROM price_history"
+                " WHERE ticker = ? ORDER BY as_of ASC",
+                (ticker,),
+            )
+        ) as cur:
+            return [{"as_of": r["as_of"], "close": r["close"]} for r in cur.fetchall()]
+
+    def price_earliest(self, ticker: str) -> str | None:
+        with self._connect() as conn, closing(
+            conn.execute(
+                "SELECT MIN(as_of) AS earliest FROM price_history WHERE ticker = ?",
+                (ticker,),
+            )
+        ) as cur:
+            row = cur.fetchone()
+        return row["earliest"] if row and row["earliest"] else None
+
+    def price_last_fetched(self, ticker: str) -> str | None:
+        with self._connect() as conn, closing(
+            conn.execute(
+                "SELECT MAX(fetched_at) AS latest FROM price_history WHERE ticker = ?",
+                (ticker,),
+            )
+        ) as cur:
+            row = cur.fetchone()
+        return row["latest"] if row and row["latest"] else None
+
+    def price_symbol(self, symbol: str) -> dict[str, Any] | None:
+        with self._connect() as conn, closing(
+            conn.execute(
+                "SELECT symbol, ticker, ok, message, fetched_at FROM price_symbol_map"
+                " WHERE symbol = ?",
+                (symbol,),
+            )
+        ) as cur:
+            row = cur.fetchone()
+        return dict(row) if row else None
 
     def last_sync(self) -> dict[str, Any] | None:
         with self._connect() as conn, closing(

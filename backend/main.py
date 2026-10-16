@@ -153,6 +153,22 @@ def allocation() -> Any:
         return _fail(exc)
 
 
+@app.get("/api/allocation/series", tags=["data"])
+def allocation_series(
+    dim: str = Query(
+        description="Allocation dimension, e.g. by_sector, by_currency."
+    ),
+    key: str = Query(description="The group to reprice, e.g. 'Technology' or 'EUR'."),
+    days: int = Query(
+        default=183, ge=5, le=3650, description="Window length in calendar days."
+    ),
+) -> Any:
+    try:
+        return service.allocation_series(dim, key, days=days)
+    except ProviderError as exc:
+        return _fail(exc)
+
+
 @app.get("/api/trades", tags=["data"])
 def trades(limit: int = Query(default=200, ge=1, le=5000)) -> Any:
     try:

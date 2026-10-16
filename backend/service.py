@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable
 
@@ -11,11 +12,22 @@ from .config import Settings
 from .models import PortfolioSnapshot
 from .providers import ProviderError, get_provider
 from .providers import benchmarks as benchmarks_provider
+from .providers import prices as prices_provider
 from .store import SnapshotStore
 
 # Daily-close data doesn't change intraday -- refetching more than once a day
 # would just be hammering a free, keyless source for the same numbers.
 BENCHMARK_REFRESH_HOURS = 20
+PRICE_REFRESH_HOURS = 20
+
+# One fetch covers every range the drill-down offers (its longest is 2Y), so
+# switching range re-reads SQLite instead of hitting the network again.
+PRICE_HISTORY_DAYS = 800
+
+# A group can hold dozens of names; fetching them one at a time would make the
+# chart take half a minute to appear. The source is a plain GET, so a small
+# pool is enough to turn that into a second or two without hammering it.
+PRICE_FETCH_WORKERS = 6
 
 
 class DashboardService:
@@ -150,6 +162,162 @@ class DashboardService:
             return True
         needed_from = (date.today() - timedelta(days=days_needed)).isoformat()
         return earliest > needed_from
+
+    # ---------------------------------------------------- group performance
+
+    def allocation_series(
+        self,
+        dim: str,
+        key: str,
+        days: int = 183,
+        fetch_fn: Callable[[str, int], list[dict]] | None = None,
+    ) -> dict[str, Any]:
+        """How one allocation group's holdings moved over time.
+
+        Prices are cached per Yahoo ticker and refetched at most once a day, so
+        the first click on a subcategory pays for the network and every later
+        range switch, and every later visit, reads SQLite. ``fetch_fn`` is
+        looked up on the module rather than bound as a default argument so
+        tests can monkeypatch the real network call out of the way.
+        """
+        if dim not in analytics.ALLOCATION_FIELDS:
+            raise ProviderError(f"Unknown allocation dimension {dim!r}.")
+
+        snapshot = self.current_snapshot(allow_sync=True)
+        group = analytics.positions_in_group(snapshot.positions, dim, key)
+        fetch = fetch_fn or prices_provider.fetch_daily_closes
+        days_needed = max(days, PRICE_HISTORY_DAYS)
+
+        series_by_symbol: dict[str, list[dict]] = {p.symbol: [] for p in group}
+        failures: dict[str, str] = {}
+
+        # One plan per distinct symbol: two accounts holding the same name must
+        # not both pay for a fetch of it.
+        plans: dict[str, list[str]] = {}
+        prior: dict[str, str] = {}
+        for position in group:
+            if position.symbol in plans:
+                continue
+            mapping = self.store.price_symbol(position.symbol)
+            cached = (mapping or {}).get("ticker") or ""
+            prior[position.symbol] = cached
+            if cached and not self._price_needs_refresh(cached, days_needed):
+                series_by_symbol[position.symbol] = self.store.price_series(cached)
+                continue
+            if mapping and not mapping["ok"] and self._recent(
+                mapping["fetched_at"], PRICE_REFRESH_HOURS
+            ):
+                # Nothing resolved here recently -- don't re-guess on every
+                # open, that is how one slow chart becomes a slow chart daily.
+                failures[position.symbol] = mapping["message"] or (
+                    f"No price history found for {position.symbol}."
+                )
+                continue
+
+            candidates: list[str] = []
+            if cached:
+                candidates.append(cached)
+            for ticker in prices_provider.candidate_tickers(
+                position.symbol, position.exchange, position.currency
+            ):
+                if ticker not in candidates:
+                    candidates.append(ticker)
+            plans[position.symbol] = candidates
+
+        if plans:
+            with ThreadPoolExecutor(
+                max_workers=min(PRICE_FETCH_WORKERS, len(plans))
+            ) as pool:
+                fetched = list(
+                    pool.map(
+                        lambda item: self._fetch_one(item, fetch, days_needed),
+                        plans.items(),
+                    )
+                )
+            for symbol, ticker, points, error in fetched:
+                if ticker and points:
+                    self.store.save_price_series(ticker, points)
+                    self.store.save_price_symbol(symbol, ticker, ok=True)
+                    series_by_symbol[symbol] = points
+                    failures.pop(symbol, None)
+                else:
+                    message = error or f"No price history found for {symbol}."
+                    self.store.save_price_symbol(symbol, "", ok=False, message=message)
+                    failures[symbol] = message
+                    # A stale cache still beats no line at all.
+                    stale = self.store.price_series(prior.get(symbol, ""))
+                    if stale:
+                        series_by_symbol[symbol] = stale
+
+        result = analytics.value_series_for_positions(group, series_by_symbol, days=days)
+        result["dim"] = dim
+        result["key"] = key
+        result["days"] = days
+        result["caveat"] = (
+            f"{result['covered']} of {result['total']} holdings have price history; "
+            "the line covers those."
+            if result["covered"] < result["total"]
+            else "Repriced from today's holdings -- quantities are held fixed, "
+            "so cash balances and later buys or sells are left out."
+        )
+        if failures:
+            result["warnings"] = [
+                f"{symbol}: {message}"
+                for symbol, message in sorted(failures.items())
+                if symbol not in series_by_symbol or not series_by_symbol[symbol]
+            ]
+        else:
+            result["warnings"] = []
+        return result
+
+    @staticmethod
+    def _fetch_one(
+        item: tuple[str, list[str]],
+        fetch: Callable[[str, int], list[dict]],
+        days_needed: int,
+    ) -> tuple[str, str, list[dict], str]:
+        """Try each candidate ticker for one symbol; first one with data wins."""
+        symbol, candidates = item
+        last_error = ""
+        for ticker in candidates:
+            try:
+                points = fetch(ticker, days_needed)
+            except ProviderError as exc:
+                last_error = str(exc)
+                continue
+            if points:
+                return symbol, ticker, points, ""
+        return (symbol, "", [], last_error or f"No price history found for {symbol}.")
+
+    def _price_needs_refresh(self, ticker: str, days_needed: int) -> bool:
+        last_fetched = self.store.price_last_fetched(ticker)
+        if not last_fetched:
+            return True
+        if not self._recent(last_fetched, PRICE_REFRESH_HOURS):
+            return True
+        earliest = self.store.price_earliest(ticker)
+        if not earliest:
+            return True
+        # A week of slack: the series starts on a *trading* day, so asking for
+        # 800 calendar days back legitimately returns a first row a few days
+        # later. Without this, every request would look one day short and
+        # refetch forever.
+        needed_from = (
+            date.today() - timedelta(days=days_needed) + timedelta(days=7)
+        ).isoformat()
+        return earliest > needed_from
+
+    @staticmethod
+    def _recent(iso_timestamp: str | None, hours: float) -> bool:
+        if not iso_timestamp:
+            return False
+        try:
+            stamp = datetime.fromisoformat(iso_timestamp)
+        except ValueError:
+            return False
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        return datetime.now(timezone.utc) - stamp <= timedelta(hours=hours)
 
     def status(self) -> dict[str, Any]:
         snapshot = self.store.latest_snapshot()

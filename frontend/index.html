@@ -185,6 +185,21 @@
       <button class="close" id="drilldown-close" aria-label="Close">&times;</button>
     </header>
     <p class="sub" id="drilldown-sub"></p>
+    <div class="drilldown-perf" id="drilldown-perf" hidden>
+      <div class="perf-head">
+        <h4>Performance over time</h4>
+        <div class="filters" role="group" aria-label="Performance range">
+          <button data-perf-days="31" aria-pressed="false">1M</button>
+          <button data-perf-days="92" aria-pressed="false">3M</button>
+          <button data-perf-days="183" aria-pressed="true">6M</button>
+          <button data-perf-days="366" aria-pressed="false">1Y</button>
+          <button data-perf-days="731" aria-pressed="false">2Y</button>
+        </div>
+      </div>
+      <p class="sub" id="drilldown-perf-sub"></p>
+      <div class="chart" id="drilldown-perf-chart"></div>
+      <p class="sub note" id="drilldown-perf-note"></p>
+    </div>
     <div class="table-scroll" id="drilldown-table"></div>
   </div>
 </div>
