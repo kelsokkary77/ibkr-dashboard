@@ -106,10 +106,27 @@ jobs:
                 f"{data['nav']['observations']} NAV points")
           PY
 
+      # The drill-down's price route is wired up and rejects a bad dimension
+      # before it fetches anything, so this needs no network. The prices
+      # themselves come from Yahoo, which CI has no business calling.
+      - name: Check the allocation series route responds
+        run: |
+          set -euo pipefail
+          code=$(curl -s -o /tmp/series.json -w "%{http_code}" \
+            "http://127.0.0.1:8787/api/allocation/series?dim=nope&key=x")
+          [ "$code" = "502" ] || { echo "::error::expected 502, got $code"; exit 1; }
+          grep -q "Unknown allocation dimension" /tmp/series.json
+          echo "allocation series route wired up"
+
       - name: Check the frontend is served
         run: |
           set -euo pipefail
-          curl -sf http://127.0.0.1:8787/ | grep -q "IBKR Portfolio Dashboard"
+          # Download first, then grep. Piping curl straight into `grep -q`
+          # makes grep exit on the first match while curl is still writing,
+          # and pipefail then reports curl's write error (23) as a failure --
+          # intermittently, and more often the bigger index.html gets.
+          curl -sf http://127.0.0.1:8787/ -o /tmp/index.html
+          grep -q "IBKR Portfolio Dashboard" /tmp/index.html
           for asset in app.js charts.js styles.css; do
             curl -sf -o /dev/null "http://127.0.0.1:8787/static/$asset"
             echo "served: $asset"
