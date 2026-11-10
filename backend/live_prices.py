@@ -24,11 +24,13 @@ from datetime import datetime, timezone
 from typing import Callable
 
 from .models import Position
-from .providers.prices import EXCHANGE_SUFFIX, candidate_tickers
+from .providers.prices import EXCHANGE_SUFFIX, YAHOO_CHART_URL, candidate_tickers
 
 # Yahoo's public chart endpoint -- the same one the benchmark overlay and the
 # per-holding price history already use. No key, no signup, ~15 min delay.
-LIVE_QUOTE_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
+LIVE_QUOTE_URL = YAHOO_CHART_URL
+# A currency pair is quoted by the same endpoint under the "=X" suffix.
+FX_QUOTE_URL = LIVE_QUOTE_URL
 
 # Venues whose listings are quoted in the US without an exchange suffix.
 US_VENUES: set[str] = {
@@ -297,3 +299,23 @@ def revalue(
         ),
         change_since_last_close=round(change, 2),
     )
+
+
+def fetch_fx(
+    currencies: set[str], base: str, get_json: Callable[[str], dict]
+) -> dict[str, float]:
+    """One FX rate per non-base currency, e.g. ``{"EUR": 1.08}``.
+
+    A pair that fails is simply absent: the revaluation then keeps those
+    holdings at their synced value instead of pretending the rate is 1.0.
+    """
+    rates: dict[str, float] = {}
+    for currency in sorted({c for c in currencies if c and c != base}):
+        pair = f"{currency}{base}=X"
+        try:
+            quote = parse_quote(pair, get_json(FX_QUOTE_URL.format(symbol=pair)))
+        except Exception:  # noqa: BLE001 - a missing rate is data, not a crash
+            continue
+        if quote.price > 0:
+            rates[currency] = quote.price
+    return rates

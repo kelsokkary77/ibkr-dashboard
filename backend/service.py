@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable
 
+import httpx
+
 from . import analytics
+from . import live_prices as live_provider
 from .config import Settings
 from .models import PortfolioSnapshot
 from .providers import ProviderError, get_provider
@@ -29,6 +33,19 @@ PRICE_HISTORY_DAYS = 800
 # pool is enough to turn that into a second or two without hammering it.
 PRICE_FETCH_WORKERS = 6
 
+# Quotes are small, independent GETs; the same small pool that keeps the price
+# history quick is more than enough for 38 tickers.
+LIVE_FETCH_WORKERS = 6
+
+
+def _yahoo_get(url: str) -> dict[str, Any]:
+    """One GET against Yahoo's public chart endpoint."""
+    response = httpx.get(
+        url, headers=prices_provider._HEADERS, timeout=15.0, follow_redirects=True
+    )
+    response.raise_for_status()
+    return response.json()
+
 
 class DashboardService:
     def __init__(self, settings: Settings, store: SnapshotStore | None = None) -> None:
@@ -37,6 +54,12 @@ class DashboardService:
         # One sync at a time: IBKR rate-limits, and concurrent syncs would race
         # on the same NAV rows.
         self._sync_lock = threading.Lock()
+        # The revaluation is expensive (one request per holding) and several
+        # tabs poll it, so the result is shared until it goes stale.
+        self._live_lock = threading.Lock()
+        self._live_cache: dict[str, Any] | None = None
+        self._live_cache_at: datetime | None = None
+        self._live_cache_stamp: str | None = None
 
     # ------------------------------------------------------------------- sync
 
@@ -56,6 +79,8 @@ class DashboardService:
                 raise ProviderError(message) from exc
 
             self.store.save_snapshot(snapshot)
+            # New quantities and cash must never be shown against old prices.
+            self.invalidate_live()
             self.store.prune()
             self.store.log_sync(
                 provider.name,
@@ -81,14 +106,23 @@ class DashboardService:
 
     def dashboard(self, allow_sync: bool = True) -> dict[str, Any]:
         snapshot = self.current_snapshot(allow_sync=allow_sync)
-        account_id = snapshot.summary.account_id or ""
+        return self._decorate(
+            analytics.build_dashboard(snapshot, nav_points=self._nav_points(snapshot)),
+            snapshot,
+        )
 
-        # Prefer the accumulated series -- it spans more than one sync.
+    def _nav_points(self, snapshot: PortfolioSnapshot) -> list[Any]:
+        """The accumulated series, which spans more than one sync."""
+        account_id = snapshot.summary.account_id or ""
         stored = self.store.nav_series(account_id=account_id)
         if len(stored) < len(snapshot.nav_history):
             stored = snapshot.nav_history
+        return stored
 
-        payload = analytics.build_dashboard(snapshot, nav_points=stored)
+    def _decorate(
+        self, payload: dict[str, Any], snapshot: PortfolioSnapshot
+    ) -> dict[str, Any]:
+        """The extras every dashboard-shaped payload carries."""
         payload["base_currency"] = (
             snapshot.summary.base_currency or self.settings.base_currency
         )
@@ -96,6 +130,164 @@ class DashboardService:
         payload["last_sync"] = self.store.last_sync()
         payload["storage"] = self.store.counts()
         return payload
+
+    # ------------------------------------------------------------ live prices
+
+    def invalidate_live(self) -> None:
+        """Forget the cached revaluation; the next poll rebuilds it."""
+        with self._live_lock:
+            self._live_cache = None
+            self._live_cache_at = None
+            self._live_cache_stamp = None
+
+    def live(self, fetch_json: Callable[[str], dict] | None = None) -> dict[str, Any]:
+        """Mark the synced book at delayed prices, for the page to poll.
+
+        Disabled for the demo provider (and when switched off), so the sample
+        page never mixes invented holdings with real quotes.
+        """
+        disabled: dict[str, Any] = {
+            "enabled": False,
+            "live": None,
+            "dashboard": None,
+        }
+        if not self.settings.live_prices or self.settings.provider == "demo":
+            return disabled
+        snapshot = self.store.latest_snapshot()
+        if snapshot is None:
+            return disabled
+
+        now = datetime.now(timezone.utc)
+        with self._live_lock:
+            fresh = (
+                self._live_cache is not None
+                and self._live_cache_at is not None
+                and self._live_cache_stamp == snapshot.fetched_at
+                and (now - self._live_cache_at).total_seconds()
+                < max(30, int(self.settings.live_refresh_seconds))
+            )
+            if fresh:
+                return self._live_cache  # type: ignore[return-value]
+            payload = self._build_live(snapshot, fetch_json, now)
+            self._live_cache = payload
+            self._live_cache_at = now
+            self._live_cache_stamp = snapshot.fetched_at
+            return payload
+
+    def _build_live(
+        self,
+        snapshot: PortfolioSnapshot,
+        fetch_json: Callable[[str], dict] | None,
+        now: datetime,
+    ) -> dict[str, Any]:
+        get_json = fetch_json or _yahoo_get
+        base = str(
+            snapshot.summary.base_currency or self.settings.base_currency or "USD"
+        ).upper()
+
+        quotes: dict[str, live_provider.Quote] = {}
+        failures: list[dict] = []
+        if snapshot.positions:
+            workers = max(1, min(LIVE_FETCH_WORKERS, len(snapshot.positions)))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = {
+                    pool.submit(live_provider.fetch_quote, position, get_json): position
+                    for position in snapshot.positions
+                }
+                for future in as_completed(futures):
+                    position = futures[future]
+                    try:
+                        quotes[position.symbol] = future.result()
+                    except Exception as exc:  # noqa: BLE001 - one bad ticker
+                        failures.append(
+                            {"symbol": position.symbol, "reason": str(exc)}
+                        )
+
+        currencies = {quote.currency for quote in quotes.values()}
+        fx = (
+            live_provider.fetch_fx(currencies, base, get_json) if currencies else {}
+        )
+        points = self._nav_points(snapshot)
+        last_close = points[-1] if points else None
+        valuation = live_provider.revalue(snapshot, quotes, fx, last_close, now)
+
+        payload = self._decorate(
+            analytics.build_dashboard(
+                self._revalued_snapshot(snapshot, valuation), nav_points=points
+            ),
+            snapshot,
+        )
+
+        # Revalue reports every position it could not price; the fetch loop's
+        # version of the reason is the more useful one (it names the ticker).
+        missing = {row["symbol"]: row for row in valuation.missing}
+        for failure in failures:
+            missing[failure["symbol"]] = failure
+
+        return {
+            "enabled": True,
+            "live": {
+                "as_of": now.isoformat(timespec="seconds"),
+                "delayed": True,
+                "refresh_seconds": int(self.settings.live_refresh_seconds),
+                "market": valuation.market,
+                "snapshot": {
+                    "fetched_at": snapshot.fetched_at,
+                    "as_of": last_close.as_of if last_close else None,
+                    "provider": snapshot.provider,
+                },
+                "fx": fx,
+                "totals": {
+                    "securities": valuation.securities,
+                    "cash": valuation.cash,
+                    "nav": valuation.nav,
+                    "change_since_last_close": valuation.change_since_last_close,
+                },
+                "last_close": (
+                    {"as_of": last_close.as_of, "nav": last_close.nav}
+                    if last_close
+                    else None
+                ),
+                "quotes": [
+                    {
+                        "symbol": quote.symbol,
+                        "ticker": quote.ticker,
+                        "price": quote.price,
+                        "currency": quote.currency,
+                        "quote_time": quote.quote_time,
+                        "stale": quote.stale,
+                    }
+                    for quote in quotes.values()
+                ],
+                "positions": valuation.positions,
+                "missing": list(missing.values()),
+                "warnings": [],
+            },
+            "dashboard": payload,
+        }
+
+    def _revalued_snapshot(
+        self, snapshot: PortfolioSnapshot, valuation: live_provider.LiveValuation
+    ) -> PortfolioSnapshot:
+        """A copy of the book with live values, for ``build_dashboard``.
+
+        Everything the page derives from positions (weights, winners, the
+        allocation donut) is then computed from the same live book the hero
+        shows, instead of two vintages of the same account.
+        """
+        live = deepcopy(snapshot)
+        values = {row["symbol"]: row for row in valuation.positions}
+        for position in live.positions:
+            row = values.get(position.symbol)
+            if not row:
+                continue
+            position.market_value = float(row["market_value"])
+            position.mark_price = float(row["price"])
+            position.unrealized_pnl = position.market_value - position.cost_basis
+        live.summary.net_liquidation = valuation.nav
+        live.summary.securities_gross_value = valuation.securities
+        live.summary.total_cash = valuation.cash
+        return live
 
     # --------------------------------------------------------------- benchmarks
 

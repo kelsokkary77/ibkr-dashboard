@@ -103,6 +103,14 @@ class Settings:
     # on every poll of the dashboard.
     scorecard_ttl_hours: float = 20.0
 
+    # --- Live delayed prices ---
+    # Between Flex statements the dashboard can mark the book at Yahoo's
+    # ~15-minute-delayed quotes, so the page stays current without a sync.
+    # Off by default for the demo provider (see DashboardService.live).
+    live_prices: bool = True
+    # One refresh covers every open tab; the browser polls, the server decides.
+    live_refresh_seconds: int = 300
+
     # --- HTTP Basic Auth --- only enabled when both are set. Needed once this
     # server is reachable from anywhere but localhost (e.g. over Tailscale),
     # since nothing else here checks who is asking.
@@ -160,6 +168,8 @@ def load_settings(env_file: Path | None = None) -> Settings:
         ).strip().rstrip("/"),
         scorecard_timeout_seconds=_env_int("SCORECARD_TIMEOUT_SECONDS", 60),
         scorecard_ttl_hours=_env_float("SCORECARD_TTL_HOURS", 20.0),
+        live_prices=_env_bool("IBKR_LIVE_PRICES", True),
+        live_refresh_seconds=_env_int("IBKR_LIVE_REFRESH_SECONDS", 300),
         auth_username=os.environ.get("IBKR_AUTH_USERNAME", "").strip(),
         auth_password=os.environ.get("IBKR_AUTH_PASSWORD", "").strip(),
     )

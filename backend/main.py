@@ -198,6 +198,20 @@ def benchmarks(
     return service.benchmarks(wanted, force=refresh)
 
 
+@app.get("/api/live", tags=["data"])
+def live() -> Any:
+    """The book at delayed prices, for the page to poll between syncs.
+
+    Never raises: a dead quote feed is a state the page renders ("Prices
+    unavailable"), not an error that breaks the dashboard.
+    """
+    try:
+        return service.live()
+    except Exception as exc:  # noqa: BLE001 - never 500 the poller
+        return {"enabled": False, "live": None, "dashboard": None,
+                "warning": str(exc)}
+
+
 @app.get("/api/scorecard", tags=["scorecard"])
 def scorecard_report() -> Any:
     """Per-holding scorecard verdicts, cached on disk and refreshed in the back.

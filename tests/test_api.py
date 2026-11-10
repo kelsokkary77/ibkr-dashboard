@@ -281,3 +281,9 @@ def test_stored_nav_history_outlives_a_single_snapshot(settings, tmp_path):
     payload = service.dashboard(allow_sync=False)
     assert payload["nav"]["observations"] == 3
     assert payload["nav"]["total_return_pct"] == pytest.approx(20.0)
+
+
+def test_api_live_is_inert_for_the_demo_provider(client):
+    body = client.get("/api/live").json()
+    assert body["enabled"] is False
+    assert body["live"] is None and body["dashboard"] is None
