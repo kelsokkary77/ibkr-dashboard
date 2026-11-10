@@ -1,0 +1,37 @@
+{
+ "status": {
+  "running": false,
+  "done": 503,
+  "total": 503,
+  "built": 1792630577,
+  "updated": 1792630577,
+  "started": 1792620227,
+  "error": null
+ },
+ "rows": [
+  {
+   "symbol": "NVDA",
+   "name": "NVIDIA Corporation",
+   "sector": "Technology",
+   "industry": "Semiconductors",
+   "price": 221.97,
+   "currency": "USD",
+   "mcap": 5216927000000.0,
+   "verdict": "Fair",
+   "verdictKind": "good",
+   "q": 8.436689347382728,
+   "qBiz": 9.209625601689643,
+   "vmi": 9.333333333333334,
+   "vmiVerdict": "Buy zone",
+   "sharia": "Likely compliant",
+   "situs": "US situs",
+   "base": 203.89534691947216,
+   "bear": 81.19163355806258,
+   "bull": 403.4021706643091,
+   "dev": 0.08864671682609004,
+   "next": 1794949200,
+   "checked": 1792627254,
+   "error": null
+  }
+ ]
+}

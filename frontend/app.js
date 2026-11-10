@@ -1,3 +1,5 @@
+// The server rewrites this specifier to ./charts.js?v=<build> on the way out,
+// so the charts module can never be served from an older cache than this file.
 import { fmt, lineChart, multiLineChart, barsH, barsV, divergingBarsV, donutChart, groupedBarsV, teardown } from "./charts.js";
 
 const state = {
@@ -5,14 +7,25 @@ const state = {
   currency: "USD",
   navRange: "6M",
   navCompare: false,
-  benchmarks: null, // lazily loaded on first "Compare" click, then cached
+  benchmarks: null, // market closes; refreshed on sync and when the tab returns
+  benchmarksFetchedAt: 0, // when that copy was pulled, so a stale tab can refresh
   allocationDim: "by_asset_class",
   positionSort: { key: "market_value", dir: "desc" },
   views: {}, // chartId -> "chart" | "table"
   // Which subcategory's drill-down is open, if any, and how far back its
   // performance line is drawn. Null whenever the overlay is closed.
   drilldown: null,
+  // The ticker whose holdings overlay is open, so the scorecard block at the
+  // top of that overlay can look its item up. Null for group drill-downs.
+  drilldownTicker: null,
   perfRequest: 0, // increments per fetch, so a slow reply can be ignored
+  // Stock Scorecard integration: its last reply, a poll timer while a scan is
+  // running, and a guard so two requests never overlap.
+  scorecard: null,
+  scorecardPoll: null,
+  scorecardFetching: false,
+  scorecardRequest: 0,
+  scorecardBusy: false,
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -71,6 +84,11 @@ async function loadDashboard({ refresh = false } = {}) {
         showError(syncBody.error || `Sync failed (HTTP ${syncRes.status})`);
         return;
       }
+      // A sync moves the portfolio forward, and the market closes move with
+      // it. Re-pull the benchmark copy here, otherwise the SPY/QQQ returns,
+      // the beta and the Compare overlay stay frozen on the day this page
+      // was opened while the NAV line keeps advancing.
+      await ensureBenchmarksLoaded({ force: true });
     }
     const res = await fetch("/api/dashboard");
     const body = await res.json();
@@ -127,6 +145,7 @@ function render() {
   renderPnl(d);
   renderCostBasisVsValue(d);
   renderPositionsTable(d);
+  renderScorecard();
   renderCashTable(d);
   renderTradesTable(d);
   renderFooter(d);
@@ -335,12 +354,12 @@ function renderHero(d) {
     { label: "SPY period return", value: spyPeriodReturnPct === null ? "--" : fmt.signedPct(spyPeriodReturnPct, 1),
       note: spyPeriodReturnPct === null
         ? (state.benchmarks ? "No SPY data for this range" : "Loading benchmark history...")
-        : `S&P 500 · ${state.navRange} range`,
+        : benchmarkAsOfNote("SPY", rangePoints, "S&P 500"),
       cls: spyPeriodReturnPct === null ? "" : spyPeriodReturnPct >= 0 ? "up" : "down" },
     { label: "QQQ period return", value: qqqPeriodReturnPct === null ? "--" : fmt.signedPct(qqqPeriodReturnPct, 1),
       note: qqqPeriodReturnPct === null
         ? (state.benchmarks ? "No QQQ data for this range" : "Loading benchmark history...")
-        : `Nasdaq-100 · ${state.navRange} range`,
+        : benchmarkAsOfNote("QQQ", rangePoints, "Nasdaq-100"),
       cls: qqqPeriodReturnPct === null ? "" : qqqPeriodReturnPct >= 0 ? "up" : "down" },
     { label: "Max drawdown", value: fmt.pct(d.nav.max_drawdown_pct, 1),
       note: d.nav.max_drawdown_date ? `Trough ${fmt.date(d.nav.max_drawdown_date)}` : "",
@@ -405,18 +424,69 @@ const BENCHMARK_META = {
   QQQ: { label: "Nasdaq-100 (QQQ)", color: "--series-3" },
 };
 
-async function ensureBenchmarksLoaded() {
-  if (state.benchmarks) return state.benchmarks;
+/** The market's closes, fetched once and then kept in state for the life of
+ * the page. force=true re-pulls them (and asks the server to bypass its own
+ * one-a-day cache), which is what "Sync now" needs: the portfolio's NAV line
+ * moves to today on every sync, and a benchmark copy left over from the day
+ * the page was opened would leave the SPY/QQQ lines frozen behind it. */
+async function ensureBenchmarksLoaded({ force = false } = {}) {
+  if (state.benchmarks && !force) return state.benchmarks;
   try {
-    const res = await fetch("/api/benchmarks");
+    const res = await fetch(force ? "/api/benchmarks?refresh=1" : "/api/benchmarks", {
+      cache: "no-store",
+    });
     const body = await res.json();
-    state.benchmarks = res.ok
-      ? body
-      : { series: {}, warnings: [body.error || `Could not load benchmark data (HTTP ${res.status}).`] };
+    if (res.ok) {
+      state.benchmarks = body;
+      state.benchmarksFetchedAt = Date.now();
+    } else {
+      state.benchmarks = {
+        series: {},
+        warnings: [body.error || `Could not load benchmark data (HTTP ${res.status}).`],
+      };
+    }
   } catch (err) {
     state.benchmarks = { series: {}, warnings: [`Could not reach the dashboard server: ${err.message}`] };
   }
   return state.benchmarks;
+}
+
+/* A dashboard tab is often left open for days. The browser keeps that copy of
+ * the market data in memory for as long as the tab lives, so coming back to a
+ * page opened last week would still show last week's SPY/QQQ closes even
+ * though the server has newer ones. Returning to a tab whose copy is more than
+ * half an hour old silently re-pulls the market data and redraws. */
+const BENCHMARK_MAX_AGE_MS = 30 * 60 * 1000;
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible" || !state.data) return;
+  ensureCurrentBuild();
+  if (Date.now() - (state.benchmarksFetchedAt || 0) < BENCHMARK_MAX_AGE_MS) return;
+  ensureBenchmarksLoaded({ force: true }).then(() => render());
+});
+
+/* Being looked at is the one moment a remembered page has to be brought up to
+ * date. Safari will happily keep serving a cached copy of this page -- and of
+ * the scripts it loads -- for days, so the page asks the server which build it
+ * currently has and moves itself onto that build when the answer differs. */
+async function ensureCurrentBuild() {
+  const here = document.documentElement.dataset.build;
+  if (!here) return;
+  let latest;
+  try {
+    const response = await fetch("/api/asset-version", { cache: "no-store" });
+    if (!response.ok) return;
+    latest = (await response.json()).version;
+  } catch {
+    return; // offline or mid-restart; the page still works with what it has
+  }
+  if (!latest || latest === here) return;
+  // One attempt per build, so a server that cannot serve the new URL never
+  // turns into a reload loop.
+  const guard = `build-reload:${latest}`;
+  if (sessionStorage.getItem(guard)) return;
+  sessionStorage.setItem(guard, "1");
+  location.replace(`/?v=${encodeURIComponent(latest)}`);
 }
 
 /**
@@ -462,23 +532,39 @@ function computePortfolioBeta(d) {
   return varBench ? cov / varBench : null;
 }
 
-/** How a benchmark moved over the exact same window as the NAV chart's
- * current range -- the first and last close *within that window*, not the
- * benchmark's own full history. Returns null until benchmark data has
- * loaded, or if that symbol has no closes inside the window (e.g. the
- * benchmark fetch partly failed). */
-function computeBenchmarkPeriodReturnPct(symbol, rangePoints) {
+/** A benchmark's closes inside the same window as the NAV chart's current
+ * range -- not its own full history. Empty until benchmark data has loaded,
+ * or if that symbol has no closes inside the window (e.g. a partly failed
+ * benchmark fetch). */
+function benchmarkWindow(symbol, rangePoints) {
   const benchPoints = state.benchmarks?.series?.[symbol];
-  if (!benchPoints || !benchPoints.length || rangePoints.length < 2) return null;
-
+  if (!benchPoints || !benchPoints.length || rangePoints.length < 2) return [];
   const start = rangePoints[0].as_of;
   const end = rangePoints[rangePoints.length - 1].as_of;
-  const windowed = benchPoints.filter((p) => p.as_of >= start && p.as_of <= end);
+  return benchPoints.filter((p) => p.as_of >= start && p.as_of <= end);
+}
+
+/** How a benchmark moved over the exact same window as the NAV chart's
+ * current range. Returns null until benchmark data has loaded, or if that
+ * symbol has no closes inside the window. */
+function computeBenchmarkPeriodReturnPct(symbol, rangePoints) {
+  const windowed = benchmarkWindow(symbol, rangePoints);
   if (windowed.length < 2) return null;
 
   const first = windowed[0].close;
   const last = windowed[windowed.length - 1].close;
   return first ? ((last / first) - 1) * 100 : null;
+}
+
+/** Note under the SPY/QQQ tiles: which trading day the market leg of the
+ * comparison actually ends on, so a range whose benchmark history stops
+ * early reads as "to Oct 28" instead of silently looking like a full-range
+ * number. */
+function benchmarkAsOfNote(symbol, rangePoints, label) {
+  const windowed = benchmarkWindow(symbol, rangePoints);
+  if (windowed.length < 2) return `No ${symbol} data for this range`;
+  const last = windowed[windowed.length - 1].as_of;
+  return `${label} · ${state.navRange} range · to ${fmt.date(last)}`;
 }
 
 /** [{as_of, <valueKey>}] -> [{as_of, y}] of % change from the first point. */
@@ -494,8 +580,11 @@ function renderNav(d) {
   const points = navPointsForRange(d);
   const n = d.nav;
 
+  // End with the date the plotted line actually reaches, so "how current is
+  // this chart?" is answered by reading the card instead of hovering.
+  const through = points.length ? ` · through ${fmt.date(points[points.length - 1].as_of)}` : "";
   $("#nav-sub").textContent = n.observations
-    ? `${n.observations} observations · ${fmt.signedPct(n.total_return_pct)} total · ${fmt.pct(n.volatility_annualized_pct, 1)} annualized volatility`
+    ? `${n.observations} observations · ${fmt.signedPct(n.total_return_pct)} total · ${fmt.pct(n.volatility_annualized_pct, 1)} annualized volatility${through}`
     : "";
   $("#nav-legend").hidden = !state.navCompare;
 
@@ -773,6 +862,9 @@ function openGroupDrilldown(dim, row) {
   const rows = positionsForGroup(dim, key);
   const overlay = $("#drilldown-overlay");
   $("#drilldown-title").textContent = row.label;
+  // A group is not one stock, so the scorecard block has nothing to show.
+  state.drilldownTicker = null;
+  renderDrilldownScorecard(null);
 
   // The performance line is tied to a real allocation group; a cash-only
   // slice has no holdings to reprice, so it gets no chart at all.
@@ -896,8 +988,10 @@ function closeGroupDrilldown() {
   // Drop the group and silence any reply still in flight, so reopening a
   // different group never gets painted with the previous one's line.
   state.drilldown = null;
+  state.drilldownTicker = null;
   state.perfRequest += 1;
   renderGroupPerformance();
+  renderDrilldownScorecard(null);
 }
 
 /** Same overlay as openGroupDrilldown, for a tile whose "group" is an
@@ -911,7 +1005,9 @@ function openPositionListDrilldown(title, subtitle, rows) {
   $("#drilldown-sub").textContent = subtitle;
   // Not an allocation group: there is nothing to reprice, so no chart.
   state.drilldown = null;
+  state.drilldownTicker = null;
   renderGroupPerformance();
+  renderDrilldownScorecard(null);
 
   if (!rows.length) {
     $("#drilldown-table").innerHTML = `<p class="empty">No positions to show.</p>`;
@@ -932,6 +1028,43 @@ function openPositionListDrilldown(title, subtitle, rows) {
       )
       .join("")}</tbody>
   </table>`;
+  overlay.hidden = false;
+}
+
+/** One holding's drill-down: the scorecard block sits at the top, above the
+ * position's own numbers, and simply stays hidden when the scorecard has not
+ * covered this ticker yet. */
+function openHoldingDrilldown(symbol) {
+  const pos = (state.data && state.data.positions ? state.data.positions : []).find(
+    (p) => p.symbol === symbol,
+  );
+  if (!pos) return;
+
+  const overlay = $("#drilldown-overlay");
+  state.drilldown = null; // a single holding has no group performance line
+  state.drilldownTicker = symbol;
+  renderGroupPerformance();
+
+  $("#drilldown-title").textContent = symbol;
+  $("#drilldown-sub").textContent =
+    `${pos.description || "Open position"} · ${fmt.currency(pos.market_value, state.currency)} · ${fmt.pct(pos.weight_pct, 1)} of book`;
+
+  $("#drilldown-table").innerHTML = `<div class="table-scroll">
+    <table>
+      <thead><tr><th>Quantity</th><th>Last price</th><th>Market value</th><th>Weight</th><th>Cost basis</th><th>Unrealized</th><th>Return</th></tr></thead>
+      <tbody><tr>
+        <td>${fmt.number(pos.quantity, 2)}</td>
+        <td>${fmt.number(pos.mark_price, 2)}</td>
+        <td>${fmt.currency(pos.market_value, state.currency)}</td>
+        <td>${fmt.pct(pos.weight_pct, 1)}</td>
+        <td>${fmt.number(pos.cost_basis_price, 2)}</td>
+        <td class="${pos.unrealized_pnl >= 0 ? "up" : "down"}">${fmt.currency(pos.unrealized_pnl, state.currency)}</td>
+        <td class="${pos.unrealized_pnl_pct >= 0 ? "up" : "down"}">${fmt.signedPct(pos.unrealized_pnl_pct)}</td>
+      </tr></tbody>
+    </table>
+  </div>`;
+
+  renderDrilldownScorecard(symbol);
   overlay.hidden = false;
 }
 
@@ -1013,6 +1146,13 @@ const POSITION_COLUMNS = [
   { key: "weight_pct", label: "Weight", type: "pct" },
   { key: "unrealized_pnl", label: "Unrealized P&L", type: "money", signed: true },
   { key: "unrealized_pnl_pct", label: "Return", type: "pct", signed: true },
+  {
+    key: "scorecard",
+    label: "Scorecard",
+    type: "scorecard",
+    sortable: false,
+    title: "Verdict from the Stock Scorecard app. The second line compares the last price with the app's own fair-value estimate.",
+  },
 ];
 
 /** Sorts positions by whatever column the Open positions table is currently
@@ -1036,6 +1176,10 @@ function renderPositionsTable(d) {
     `${rows.length} open positions · click a column to sort`;
 
   const head = POSITION_COLUMNS.map((c) => {
+    // The scorecard column is a read-only verdict, not a sort key.
+    if (c.sortable === false) {
+      return `<th class="scorecard-head" title="${escapeHtml(c.title || "")}">${c.label}</th>`;
+    }
     const active = c.key === key;
     const sortAttr = active ? ` aria-sort="${dir === "asc" ? "ascending" : "descending"}"` : "";
     const arrow = active ? (dir === "asc" ? "▲" : "▼") : "▾";
@@ -1061,6 +1205,12 @@ function renderPositionsTable(d) {
       renderPnl(state.data);
     });
   });
+
+  // Opening a single holding reuses the drill-down overlay; its scorecard
+  // block reads the item for this ticker when one exists.
+  $$("#positions-table .holding-link").forEach((btn) => {
+    btn.addEventListener("click", () => openHoldingDrilldown(btn.dataset.symbol));
+  });
 }
 
 function cell(row, col) {
@@ -1082,11 +1232,487 @@ function cell(row, col) {
       const text = col.signed ? fmt.signedPct(value, 1) : fmt.pct(value, 1);
       return `<td class="${cls}">${text}</td>`;
     }
+    case "scorecard":
+      return scorecardCell(row);
     default: {
-      const cls = col.cls || (col.key === "symbol" ? "sym" : "");
+      if (col.key === "symbol") {
+        return `<td class="sym"><button type="button" class="holding-link" data-symbol="${escapeHtml(value ?? "")}" title="Open ${escapeHtml(value ?? "")}">${escapeHtml(value ?? "")}</button></td>`;
+      }
+      const cls = col.cls || "";
       return `<td class="${cls}" title="${escapeHtml(value ?? "")}">${escapeHtml(value ?? "")}</td>`;
     }
   }
+}
+
+/* ------------------------------------------------------------- scorecard */
+
+/* The Stock Scorecard runs as a separate local app and exposes a cached read
+   API. Everything below is an optional layer: a missing reply, an offline
+   app or an empty items map must leave the rest of the dashboard untouched. */
+
+const SCORECARD_DEFAULT_URL = "http://localhost:8765";
+const SCORECARD_POLL_MS = 3000;
+
+function scorecardUrl(value) {
+  const url = String(value || "");
+  return /^https?:\/\//i.test(url) ? url : "";
+}
+
+function scorecardItemFor(ticker) {
+  if (!ticker) return null;
+  const items = (state.scorecard && state.scorecard.items) || {};
+  const wanted = String(ticker).toUpperCase();
+  if (items[ticker]) return items[ticker];
+  const key = Object.keys(items).find((k) => k.toUpperCase() === wanted);
+  return key ? items[key] : null;
+}
+
+function scorecardCheckedLabel(iso) {
+  if (!iso) return "";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  return `checked ${date.toLocaleString("en-US", {
+    month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
+  })}`;
+}
+
+/** One chip, colour-coded by verdict_kind, with the verdict itself always
+ * spelled out so the meaning never rests on colour alone. */
+function verdictChipHtml(item) {
+  if (!item) return `<span class="verdict-chip muted">—</span>`;
+  if (item.state === "pending") {
+    return `<span class="verdict-chip muted">checking…</span>`;
+  }
+  if (item.state === "error" || item.state === "unsupported") {
+    const why = item.error || "No scorecard data for this holding.";
+    return `<span class="verdict-chip muted" title="${escapeHtml(why)}">—</span>`;
+  }
+  if (!item.verdict) return `<span class="verdict-chip muted">—</span>`;
+  const kind = ["good", "neutral", "warn", "bad"].includes(item.verdict_kind)
+    ? item.verdict_kind
+    : "neutral";
+  const title = item.stale ? ` title="Scorecard data may be stale."` : "";
+  return `<span class="verdict-chip ${kind}"${title}>${escapeHtml(item.verdict)}</span>`;
+}
+
+/** Last column of the Open positions table. Never colour-only: a verdict
+ * chip and a "vs value" line are both text. */
+function scorecardCell(row) {
+  const item = scorecardItemFor(row.symbol);
+  if (!item) return `<td class="scorecard-cell">—</td>`;
+  if (item.state === "pending") {
+    return `<td class="scorecard-cell"><span class="verdict-chip muted">checking…</span></td>`;
+  }
+  if (item.state === "error" || item.state === "unsupported") {
+    const why = item.error || "No scorecard data for this holding.";
+    return `<td class="scorecard-cell" title="${escapeHtml(why)}">—</td>`;
+  }
+  const line = typeof item.dev_pct === "number"
+    ? `${fmt.signedPct(item.dev_pct, 0)} vs value`
+    : "not scored";
+  // A holding outside the scorecard's S&P 500 screen gets price data but no
+  // verdict; say so in the tooltip rather than leaving a bare dash.
+  const why = item.verdict
+    ? ""
+    : "Not in the scorecard's S&P 500 screen, so there is no verdict for it.";
+  const notes = [item.stale ? "Scorecard data may be stale." : "", why].filter(Boolean);
+  const title = notes.length ? ` title="${escapeHtml(notes.join(" "))}"` : "";
+  return `<td class="scorecard-cell"${title}>
+    ${verdictChipHtml(item)}
+    <span class="dev-line">${escapeHtml(line)}</span>
+  </td>`;
+}
+
+/** Repaint only the verdict cells after a poll, so the table keeps its sort,
+ * hover state and listeners instead of being rebuilt under the pointer. */
+function refreshScorecardCells() {
+  $$("#positions-table tbody tr").forEach((tr) => {
+    const link = tr.querySelector(".holding-link");
+    const cell = tr.lastElementChild;
+    if (!link || !cell || !cell.classList.contains("scorecard-cell")) return;
+    cell.outerHTML = scorecardCell({ symbol: link.dataset.symbol });
+  });
+}
+
+function scorecardNeedsAttention(item) {
+  if (!item || item.state !== "ok") return false;
+  if (item.verdict_kind === "bad" || item.verdict_kind === "warn") return true;
+  if (item.sharia === "fail") return true;
+  if (typeof item.dev_pct === "number" && item.dev_pct >= 15) return true;
+  if (typeof item.quality === "number" && item.quality < 50) return true;
+  return false;
+}
+
+/** Worst deviation first (furthest above the scorecard's own value), then
+ * the weakest quality score, then non-halal names. */
+function scorecardAttentionItems(items) {
+  return Object.values(items || {})
+    .filter(scorecardNeedsAttention)
+    .sort((a, b) => {
+      const aDev = typeof a.dev_pct === "number" ? a.dev_pct : -1e9;
+      const bDev = typeof b.dev_pct === "number" ? b.dev_pct : -1e9;
+      if (bDev !== aDev) return bDev - aDev;
+      const aQuality = typeof a.quality === "number" ? a.quality : 1e9;
+      const bQuality = typeof b.quality === "number" ? b.quality : 1e9;
+      if (aQuality !== bQuality) return aQuality - bQuality;
+      const aFail = a.sharia === "fail" ? 0 : 1;
+      const bFail = b.sharia === "fail" ? 0 : 1;
+      if (aFail !== bFail) return aFail - bFail;
+      return String(a.ticker || "").localeCompare(String(b.ticker || ""));
+    });
+}
+
+function scorecardTiles(summary) {
+  const c = state.currency;
+  const s = summary || {};
+  const total = Number(s.total_value) || 0;
+  const covered = Number(s.covered_value) || 0;
+  const avoid = Number(s.avoid_value) || 0;
+  const expensive = Number(s.expensive_value) || 0;
+  const threshold = Number(s.us_situs_threshold) || 60000;
+  const usValue = Number(s.us_situs_value) || 0;
+  const coveredPct = typeof s.covered_pct === "number"
+    ? s.covered_pct
+    : (total ? (covered / total) * 100 : 0);
+
+  const groups = Array.isArray(s.avoid_breakdown) ? s.avoid_breakdown : [];
+  const namedGroup = (group) => {
+    const tickers = Array.isArray(group.tickers) ? group.tickers : [];
+    if (!tickers.length) return group.verdict;
+    const shown = tickers.slice(0, 3).join(", ");
+    const extra = tickers.length > 3 ? ` +${tickers.length - 3}` : "";
+    return `${group.verdict}: ${shown}${extra}`;
+  };
+  const avoidNote = groups.length
+    ? groups.map(namedGroup).join(" · ")
+    : avoid > 0
+      ? "Flagged bad by the scorecard"
+      : "Nothing flagged to avoid";
+
+  return [
+    {
+      label: "Book covered",
+      value: fmt.pct(coveredPct, 1),
+      note: `${fmt.currency(covered, c)} of ${fmt.currency(total, c)}`,
+    },
+    {
+      label: "Value to avoid",
+      value: fmt.currency(avoid, c),
+      // The scorecard's "bad" band is Avoid, Speculative *and* Overpriced, so
+      // name whichever ones actually produced this number.
+      note: avoidNote,
+      cls: avoid > 0 ? "down" : "",
+    },
+    {
+      label: "Priced ≥15% above value",
+      value: fmt.currency(expensive, c),
+      note: expensive > 0 ? "Above the scorecard's own value" : "Nothing that expensive",
+      cls: expensive > 0 ? "down" : "",
+    },
+    {
+      label: "US-situs value",
+      value: fmt.currency(usValue, c),
+      note: `${fmt.pct(usValue / threshold * 100, 0)} of ${fmt.currency(threshold, c)} threshold`,
+      cls: usValue >= threshold ? "down" : "",
+    },
+  ];
+}
+
+function scorecardTilesHtml(summary) {
+  return `<div class="tiles scorecard-tiles">${scorecardTiles(summary)
+    .map(
+      (t) => `<div class="tile">
+        <div class="label">${escapeHtml(t.label)}</div>
+        <div class="value ${t.cls || ""}">${escapeHtml(t.value)}</div>
+        <div class="delta">${escapeHtml(t.note || "")}</div>
+      </div>`,
+    )
+    .join("")}</div>`;
+}
+
+function scorecardAttentionHtml(items) {
+  const rows = scorecardAttentionItems(items);
+  if (!rows.length) {
+    return `<p class="empty scorecard-empty">No names need attention right now.</p>`;
+  }
+
+  const body = rows
+    .map((item) => {
+      const ticker = item.ticker || "—";
+      const url = scorecardUrl(item.report_url);
+      const name = url
+        ? `<a class="scorecard-name" href="${escapeHtml(url)}" target="_blank" rel="noopener" title="Open the full Stock Scorecard report for ${escapeHtml(ticker)}">${escapeHtml(ticker)}<span aria-hidden="true"> ↗</span></a>`
+        : escapeHtml(ticker);
+      const dev = typeof item.dev_pct === "number" ? item.dev_pct : null;
+      const devText = dev === null ? "—" : fmt.signedPct(dev, 0);
+      const devCls = dev === null ? "" : dev >= 15 ? "down" : dev <= -15 ? "up" : "";
+      const quality = typeof item.quality === "number" ? `${item.quality}` : "—";
+      const sharia = item.sharia === "pass"
+        ? "Pass"
+        : item.sharia === "fail"
+          ? "Fail"
+          : item.sharia === "unclear"
+            ? "Unclear"
+            : "—";
+      const shariaCls = item.sharia === "fail" ? "down" : item.sharia === "pass" ? "up" : "";
+      return `<tr>
+        <td class="sym">${name}</td>
+        <td>${verdictChipHtml(item)}</td>
+        <td class="${devCls}">${devText}</td>
+        <td>${quality}</td>
+        <td class="${shariaCls}">${sharia}</td>
+      </tr>`;
+    })
+    .join("");
+
+  return `<div class="table-scroll scorecard-table-wrap">
+    <table class="scorecard-table">
+      <thead><tr><th>Holding</th><th>Verdict</th><th>vs value</th><th>Quality</th><th>Sharia</th></tr></thead>
+      <tbody>${body}</tbody>
+    </table>
+  </div>`;
+}
+
+function renderScorecard() {
+  const sub = $("#scorecard-sub");
+  const box = $("#scorecard-body");
+  if (!sub || !box) return;
+
+  const sc = state.scorecard;
+  if (!sc) {
+    sub.textContent = "Checking...";
+    box.innerHTML = `<p class="empty scorecard-empty">Checking the Stock Scorecard app...</p>`;
+    return;
+  }
+
+  const appUrl = scorecardUrl(sc.app_url) || SCORECARD_DEFAULT_URL;
+  const status = sc.status || "running";
+
+  if (status === "backend-stale") {
+    sub.textContent = "";
+    box.innerHTML = `<div class="scorecard-notice">
+      <span class="scorecard-notice-text">This page is newer than the running dashboard server, which has no scorecard endpoint yet. Restart the dashboard (quit it, then start it again) and reload this page.</span>
+    </div>`;
+    return;
+  }
+
+  if (status === "offline") {
+    sub.textContent = "";
+    box.innerHTML = `<div class="scorecard-notice">
+      <span class="scorecard-notice-text">Stock Scorecard app is offline at <code>${escapeHtml(appUrl)}</code>.</span>
+      <button type="button" data-scorecard-refresh data-label="Re-check">Re-check</button>
+    </div>`;
+    return;
+  }
+
+  const progress = sc.progress || {};
+  const done = Number(progress.done) || 0;
+  const total = Number(progress.total) || 0;
+  const checked = scorecardCheckedLabel(sc.checked_at);
+
+  if (status === "ok") {
+    sub.textContent = checked || "Checked";
+  } else {
+    sub.textContent = total ? `checking ${done} of ${total}` : "checking...";
+  }
+
+  let html = "";
+  if (status !== "ok") {
+    const pct = total ? Math.round((done / total) * 100) : 0;
+    html += `<div class="scorecard-progress">
+      <span>checking ${done} of ${total || "?"}</span>
+      <span class="track" role="progressbar" aria-valuemin="0" aria-valuemax="${total || 0}" aria-valuenow="${done}">
+        <span class="fill" style="width:${pct}%"></span>
+      </span>
+    </div>`;
+  } else {
+    html += scorecardTilesHtml(sc.summary);
+  }
+
+  // While a scan runs, show any verdicts already in hand; on the finished
+  // pass, say so plainly when nothing needs attention.
+  const attention = scorecardAttentionItems(sc.items);
+  if (status === "ok" || attention.length) {
+    html += scorecardAttentionHtml(sc.items);
+  }
+  box.innerHTML = html;
+}
+
+/** The block at the top of a single holding's drill-down. Group drill-downs
+ * have no single ticker, so it stays hidden for those. */
+function renderDrilldownScorecard(ticker) {
+  const box = $("#drilldown-scorecard");
+  if (!box) return;
+  const item = scorecardItemFor(ticker);
+  if (!item || item.state !== "ok") {
+    box.hidden = true;
+    box.innerHTML = "";
+    return;
+  }
+
+  const fact = (label, value, cls = "") =>
+    `<div class="scorecard-fact"><span class="label">${escapeHtml(label)}</span><span class="val ${cls}">${value}</span></div>`;
+  const sharia = item.sharia === "pass"
+    ? "Pass"
+    : item.sharia === "fail"
+      ? "Fail"
+      : item.sharia === "unclear"
+        ? "Unclear"
+        : "—";
+  const shariaCls = item.sharia === "fail" ? "down" : item.sharia === "pass" ? "up" : "";
+  const situs = item.situs === "US" ? "US-situs" : item.situs === "foreign" ? "Foreign" : "—";
+  const insider = item.insider || {};
+  const buys = Number(insider.buys) || 0;
+  const sells = Number(insider.sells) || 0;
+  const nextEarnings = item.next_earnings
+    ? fmt.date(item.next_earnings, { year: "numeric", month: "short", day: "numeric" })
+    : "—";
+  const flags = Array.isArray(item.flags) ? item.flags.filter(Boolean) : [];
+  const url = scorecardUrl(item.report_url);
+  const checked = scorecardCheckedLabel(item.fetched_at);
+
+  box.innerHTML = `
+    <div class="scorecard-panel-head">
+      <h4>Stock Scorecard</h4>
+      ${verdictChipHtml(item)}
+      ${item.stale ? `<span class="scorecard-stale">stale</span>` : ""}
+      <span class="spacer"></span>
+      ${checked ? `<span class="scorecard-checked">${escapeHtml(checked)}</span>` : ""}
+    </div>
+    <div class="scorecard-facts">
+      ${fact("Price vs base value", `${fmt.number(item.price, 2)} vs ${fmt.number(item.base, 2)} (${fmt.signedPct(item.dev_pct, 1)})`)}
+      ${fact("Quality", item.quality === null || item.quality === undefined ? "—" : `${fmt.number(item.quality, 0)} / 100`)}
+      ${fact("Business", item.business === null || item.business === undefined ? "—" : `${fmt.number(item.business, 0)} / 100`)}
+      ${fact("Sharia", escapeHtml(sharia), shariaCls)}
+      ${fact("US situs", escapeHtml(situs))}
+      ${fact("Next earnings", escapeHtml(nextEarnings))}
+      ${fact("Insider, 6 months", `${buys} ${buys === 1 ? "buy" : "buys"} · ${sells} ${sells === 1 ? "sell" : "sells"}`)}
+    </div>
+    <div class="scorecard-flags-wrap">
+      <span class="label">Flags</span>
+      ${flags.length
+        ? `<ul class="scorecard-flags">${flags.map((f) => `<li>${escapeHtml(f)}</li>`).join("")}</ul>`
+        : `<span class="scorecard-flags-none">None flagged.</span>`}
+    </div>
+    ${url ? `<a class="scorecard-report" href="${escapeHtml(url)}" target="_blank" rel="noopener">Open the full report ↗</a>` : ""}
+  `;
+  box.hidden = false;
+}
+
+/* ------------------------------------------------- scorecard data & polling */
+
+async function loadScorecard() {
+  if (state.scorecardFetching) return;
+  state.scorecardFetching = true;
+  const token = ++state.scorecardRequest;
+  try {
+    const res = await fetch("/api/scorecard", { cache: "no-store" });
+    // A 404 means this browser is talking to an older dashboard server that
+    // predates the scorecard endpoint -- a different problem from the
+    // scorecard app being down, and fixed by restarting the dashboard.
+    if (res.status === 404) {
+      if (token !== state.scorecardRequest) return;
+      markScorecardBackendStale();
+      return;
+    }
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const body = await res.json();
+    if (token !== state.scorecardRequest) return;
+    if (!body || typeof body !== "object") throw new Error("Unexpected scorecard reply");
+    state.scorecard = body;
+  } catch (err) {
+    if (token !== state.scorecardRequest) return;
+    markScorecardOffline(err);
+  } finally {
+    if (token === state.scorecardRequest) {
+      state.scorecardFetching = false;
+      // The positions table is usually painted before this fetch lands, so
+      // refresh its verdict cells once the data exists.
+      refreshScorecardCells();
+      renderScorecard();
+      renderDrilldownScorecard(state.drilldownTicker);
+      syncScorecardPoll();
+    }
+  }
+}
+
+/** The dashboard treats "no reply" exactly like the app's own offline state:
+ * a quiet notice in one card, never the global error banner. */
+function markScorecardOffline() {
+  const previous = state.scorecard || {};
+  state.scorecard = {
+    status: "offline",
+    checked_at: previous.checked_at || null,
+    progress: previous.progress || { done: 0, total: 0 },
+    app_url: previous.app_url || SCORECARD_DEFAULT_URL,
+    summary: previous.summary || {},
+    items: previous.items || {},
+  };
+}
+
+/** The server predates the scorecard endpoint (a page reload after updating the
+ * code but before restarting the backend). Say so, because "app offline" would
+ * send the reader off to restart the wrong thing. */
+function markScorecardBackendStale() {
+  state.scorecard = {
+    status: "backend-stale",
+    checked_at: null,
+    progress: { done: 0, total: 0 },
+    app_url: SCORECARD_DEFAULT_URL,
+    summary: {},
+    items: {},
+  };
+}
+
+function stopScorecardPoll() {
+  if (state.scorecardPoll) {
+    clearInterval(state.scorecardPoll);
+    state.scorecardPoll = null;
+  }
+}
+
+function syncScorecardPoll() {
+  stopScorecardPoll();
+  if (state.scorecard && state.scorecard.status === "running") {
+    state.scorecardPoll = setInterval(loadScorecard, SCORECARD_POLL_MS);
+  }
+}
+
+function setScorecardRefreshBusy(busy) {
+  $$("[data-scorecard-refresh]").forEach((btn) => {
+    btn.disabled = busy;
+    btn.textContent = busy ? "Checking…" : btn.dataset.label || "Re-check";
+  });
+}
+
+async function refreshScorecard() {
+  if (state.scorecardBusy) return;
+  state.scorecardBusy = true;
+  setScorecardRefreshBusy(true);
+  try {
+    await fetch("/api/scorecard/refresh", { method: "POST" });
+  } catch {
+    /* The GET below is the source of truth; an unreachable app is shown as
+       the calm offline notice rather than an error. */
+  }
+  state.scorecardBusy = false;
+  setScorecardRefreshBusy(false);
+  // The POST only queues the scan, so assume "running" and let the next GET
+  // correct us: that guarantees polling resumes even if the previous view was
+  // offline or still the already-finished snapshot.
+  state.scorecard = state.scorecard
+    ? { ...state.scorecard, status: "running" }
+    : {
+        status: "running",
+        checked_at: null,
+        progress: { done: 0, total: 0 },
+        app_url: SCORECARD_DEFAULT_URL,
+        summary: {},
+        items: {},
+      };
+  renderScorecard();
+  syncScorecardPoll();
+  await loadScorecard();
 }
 
 function renderCashTable(d) {
@@ -1151,6 +1777,11 @@ function renderFooter(d) {
     );
   }
   parts.push("Values are shown in the account's base currency as reported by IBKR.");
+  // Which copy of the page code is running. A browser that served a remembered
+  // app.js keeps showing the old stamp, so "is my page current?" is answerable
+  // by looking at the footer instead of guessing.
+  const build = document.documentElement.dataset.build;
+  if (build) parts.push(`Page build ${build}.`);
   $("#foot").textContent = parts.join(" ");
 }
 
@@ -1225,8 +1856,16 @@ function initControls() {
       }[chart])(state.data);
     });
   });
+  $("#scorecard-refresh").addEventListener("click", refreshScorecard);
+  // The offline notice builds its own Re-check button on every render, so one
+  // listener on the card body survives those replacements.
+  $("#scorecard-body").addEventListener("click", (event) => {
+    if (event.target.closest("[data-scorecard-refresh]")) refreshScorecard();
+  });
 }
 
 initTheme();
 initControls();
+loadScorecard();
 loadDashboard();
+ensureCurrentBuild();

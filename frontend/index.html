@@ -1,12 +1,12 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-build="{{ASSET_VERSION}}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>IBKR Portfolio Dashboard</title>
 <meta name="description" content="Interactive Brokers account synced into tables and charts.">
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>📊</text></svg>">
-<link rel="stylesheet" href="/static/styles.css">
+<link rel="icon" type="image/png" href="/static/icon.png">
+<link rel="stylesheet" href="/static/styles.css?v={{ASSET_VERSION}}">
 </head>
 <body>
 <div class="wrap">
@@ -160,6 +160,18 @@
     <div class="table-scroll" id="positions-table"></div>
   </section>
 
+  <!-- Verdicts come from the separate Stock Scorecard app. This dashboard only
+       reads its cached API, so the rest of the page works when it is offline. -->
+  <section class="card" id="scorecard-card">
+    <header>
+      <h2>Scorecard review</h2>
+      <p class="sub" id="scorecard-sub"></p>
+      <span class="spacer"></span>
+      <button id="scorecard-refresh" data-label="Re-check now" title="Ask the Stock Scorecard app to re-check these holdings">Re-check now</button>
+    </header>
+    <div id="scorecard-body"></div>
+  </section>
+
   <div class="grid-2">
     <section class="card">
       <header><h2>Cash balances</h2></header>
@@ -185,6 +197,8 @@
       <button class="close" id="drilldown-close" aria-label="Close">&times;</button>
     </header>
     <p class="sub" id="drilldown-sub"></p>
+    <!-- Filled only for a single holding whose ticker has scorecard data. -->
+    <div class="drilldown-scorecard" id="drilldown-scorecard" hidden></div>
     <div class="drilldown-perf" id="drilldown-perf" hidden>
       <div class="perf-head">
         <h4>Performance over time</h4>
@@ -204,6 +218,9 @@
   </div>
 </div>
 
-<script type="module" src="/static/app.js"></script>
+<!-- The ?v= stamp is filled in by the server from the frontend files' own
+     timestamps: Safari in particular will happily reuse a remembered copy of
+     a module, so every edit needs a URL that has never been cached before. -->
+<script type="module" src="/static/app.js?v={{ASSET_VERSION}}"></script>
 </body>
 </html>

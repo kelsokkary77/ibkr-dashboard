@@ -1,0 +1,116 @@
+{
+ "symbol": "NVDA",
+ "source": "Nasdaq",
+ "name": "NVIDIA Corporation",
+ "exchange": "NASDAQ-GS",
+ "currency": "USD",
+ "quoteType": "STOCKS",
+ "sector": "Technology",
+ "industry": "Semiconductors",
+ "price": 213.195,
+ "change": -8.775,
+ "changePct": -0.0395,
+ "marketState": "REGULAR",
+ "priceTime": "Oct 22, 2026 11:31 AM ET",
+ "nextEarnings": [
+  1794949200
+ ],
+ "warnings": [],
+ "alerts": [],
+ "targets": {
+  "low": 180.0,
+  "mean": 328.71695,
+  "median": 315.0,
+  "high": 515.0,
+  "n": 59
+ },
+ "recKey": "strong_buy",
+ "asOf": 1792683105,
+ "insiders": {
+  "trades": [
+   {
+    "date": "2026-09-21",
+    "name": "Teter Timothy S.",
+    "role": "EVP, General Counsel and Sec",
+    "code": "S",
+    "shares": 12483.0,
+    "price": 222.1932,
+    "value": 2773638,
+    "plan": true
+   },
+   {
+    "date": "2026-09-21",
+    "name": "Teter Timothy S.",
+    "role": "EVP, General Counsel and Sec",
+    "code": "S",
+    "shares": 13478.0,
+    "price": 223.0489,
+    "value": 3006253,
+    "plan": true
+   },
+   {
+    "date": "2026-09-21",
+    "name": "Teter Timothy S.",
+    "role": "EVP, General Counsel and Sec",
+    "code": "S",
+    "shares": 4499.0,
+    "price": 223.7479,
+    "value": 1006642,
+    "plan": true
+   },
+   {
+    "date": "2026-09-18",
+    "name": "STEVENS MARK A",
+    "role": "Director",
+    "code": "S",
+    "shares": 1356000.0,
+    "price": 219.7219,
+    "value": 297942896,
+    "plan": false
+   },
+   {
+    "date": "2026-09-18",
+    "name": "STEVENS MARK A",
+    "role": "Director",
+    "code": "S",
+    "shares": 10000.0,
+    "price": 220.4199,
+    "value": 2204199,
+    "plan": false
+   },
+   {
+    "date": "2026-09-17",
+    "name": "Kress Colette",
+    "role": "EVP & Chief Financial Officer",
+    "code": "S",
+    "shares": 4681.0,
+    "price": 218.0144,
+    "value": 1020525,
+    "plan": true
+   },
+   {
+    "date": "2026-09-17",
+    "name": "Kress Colette",
+    "role": "EVP & Chief Financial Officer",
+    "code": "S",
+    "shares": 20369.0,
+    "price": 219.0172,
+    "value": 4461161,
+    "plan": true
+   },
+   {
+    "date": "2026-09-17",
+    "name": "Kress Colette",
+    "role": "EVP & Chief Financial Officer",
+    "code": "S",
+    "shares": 9868.0,
+    "price": 219.5932,
+    "value": 2166946,
+    "plan": true
+   }
+  ],
+  "filingsRead": 37,
+  "filingsTotal": 37,
+  "days": 183
+ }
+}

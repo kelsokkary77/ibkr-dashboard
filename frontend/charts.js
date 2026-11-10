@@ -116,6 +116,25 @@ function niceTicks(min, max, count = 5) {
 }
 
 /**
+ * Which points the x-axis prints a date under. Evenly spaced, but the newest
+ * point always gets a label: the end date is the first thing anyone checks,
+ * and when it is missing a chart that is up to date reads as months stale.
+ * The tick before the last is dropped when the two labels would collide.
+ */
+function xTickIndexes(length, maxTicks) {
+  if (length < 2) return [0];
+  const step = Math.max(1, Math.ceil(length / maxTicks));
+  const idx = [];
+  for (let i = 0; i < length; i += step) idx.push(i);
+  const last = length - 1;
+  if (idx[idx.length - 1] !== last) {
+    if (last - idx[idx.length - 1] < step * 0.75) idx.pop();
+    idx.push(last);
+  }
+  return idx;
+}
+
+/**
  * Bar path: square at the baseline, 4px rounded at the data end.
  * `dir` is the direction the bar grows: "right" | "left" | "up" | "down".
  */
@@ -289,11 +308,14 @@ export function lineChart(container, options) {
 
     // X ticks: as many as fit without colliding (roughly 74px apart).
     const maxTicks = Math.max(2, Math.min(6, Math.floor(plotW / 74)));
-    const step = Math.max(1, Math.ceil(points.length / maxTicks));
-    for (let i = 0; i < points.length; i += step) {
+    for (const i of xTickIndexes(points.length, maxTicks)) {
+      const last = i === points.length - 1;
       svg.appendChild(
-        el("text", { x: xAt(i), y: height - 7, "text-anchor": "middle", class: "tick" },
-          fmt.date(points[i][xKey])),
+        el("text", {
+          x: xAt(i), y: height - 7,
+          "text-anchor": last ? "end" : "middle",
+          class: "tick",
+        }, fmt.date(points[i][xKey])),
       );
     }
 
@@ -418,11 +440,23 @@ export function multiLineChart(container, options) {
     const plotW = Math.max(10, width - pad.left - pad.right);
     const plotH = Math.max(10, height - pad.top - pad.bottom);
 
-    // The reference series for the x-axis and hover index is whichever has
-    // the most points -- the others are shorter only because a benchmark's
-    // trading-day history doesn't line up 1:1 with sync days.
+    // The reference series for the tick labels and the hover target is
+    // whichever has the most points.
     const ref = usable.reduce((a, b) => (a.points.length >= b.points.length ? a : b));
-    const xAt = (i) => pad.left + (plotW * i) / (ref.points.length - 1);
+
+    // x is a real date axis, not an array index: the portfolio has a point for
+    // every sync day (weekends included), a benchmark only for trading days.
+    // Plotting both by index ended the SPY/QQQ lines weeks before the right
+    // edge, which reads exactly like stale market data.
+    const timeOf = (p) => new Date(p[xKey]).getTime();
+    const times = usable.flatMap((s) => [
+      timeOf(s.points[0]),
+      timeOf(s.points[s.points.length - 1]),
+    ]);
+    const t0 = Math.min(...times);
+    const t1 = Math.max(...times);
+    const xAtTime = (t) => pad.left + (plotW * (t - t0)) / (t1 - t0 || 1);
+    const xAt = (p) => xAtTime(timeOf(p));
     const yAt = (v) => pad.top + plotH - ((v - lo) / (hi - lo || 1)) * plotH;
 
     const svg = el("svg", {
@@ -461,18 +495,22 @@ export function multiLineChart(container, options) {
     }
 
     const maxTicks = Math.max(2, Math.min(6, Math.floor(plotW / 74)));
-    const step = Math.max(1, Math.ceil(ref.points.length / maxTicks));
-    for (let i = 0; i < ref.points.length; i += step) {
+    for (const i of xTickIndexes(ref.points.length, maxTicks)) {
+      const point = ref.points[i];
+      const last = i === ref.points.length - 1;
       svg.appendChild(
-        el("text", { x: xAt(i), y: height - 7, "text-anchor": "middle", class: "tick" },
-          fmt.date(ref.points[i][xKey])),
+        el("text", {
+          x: xAt(point), y: height - 7,
+          "text-anchor": last ? "end" : "middle",
+          class: "tick",
+        }, fmt.date(point[xKey])),
       );
     }
 
     for (const s of usable) {
       const color = token(s.color || "--series-1");
       const linePath = s.points
-        .map((p, i) => `${i === 0 ? "M" : "L"}${xAt(i).toFixed(2)},${yAt(Number(p[yKey]) || 0).toFixed(2)}`)
+        .map((p, i) => `${i === 0 ? "M" : "L"}${xAt(p).toFixed(2)},${yAt(Number(p[yKey]) || 0).toFixed(2)}`)
         .join(" ");
       svg.appendChild(
         el("path", {
@@ -480,10 +518,10 @@ export function multiLineChart(container, options) {
           "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round",
         }),
       );
-      const lastIdx = s.points.length - 1;
+      const lastPoint = s.points[s.points.length - 1];
       svg.appendChild(
         el("circle", {
-          cx: xAt(lastIdx), cy: yAt(Number(s.points[lastIdx][yKey]) || 0),
+          cx: xAt(lastPoint), cy: yAt(Number(lastPoint[yKey]) || 0),
           r: 4.5, fill: color, stroke: surface, "stroke-width": 2,
         }),
       );
@@ -502,24 +540,28 @@ export function multiLineChart(container, options) {
     hit.addEventListener("pointermove", (event) => {
       const box = svg.getBoundingClientRect();
       const px = ((event.clientX - box.left) / box.width) * width;
-      const idx = Math.max(
-        0,
-        Math.min(ref.points.length - 1, Math.round(((px - pad.left) / plotW) * (ref.points.length - 1))),
-      );
-      const x = xAt(idx);
+      const frac = Math.max(0, Math.min(1, (px - pad.left) / plotW));
+      const at = t0 + frac * (t1 - t0);
+      // Each series is read at the point nearest the hovered moment, since a
+      // benchmark has no row on portfolio-only dates (weekends, holidays).
+      const nearest = (s) =>
+        s.points.reduce(
+          (best, p) => (Math.abs(timeOf(p) - at) < Math.abs(timeOf(best) - at) ? p : best),
+          s.points[0],
+        );
+      const x = xAt(nearest(ref));
       crosshair.setAttribute("x1", x);
       crosshair.setAttribute("x2", x);
       crosshair.setAttribute("opacity", 1);
 
       const rows = usable
         .map((s) => {
-          const point = s.points[Math.min(idx, s.points.length - 1)];
-          const value = Number(point[yKey]) || 0;
+          const value = Number(nearest(s)[yKey]) || 0;
           return `<div class="t-row"><span>${s.label}</span><span class="${value >= 0 ? "up" : "down"}">${valueFormat(value)}</span></div>`;
         })
         .join("");
       tooltip.show(
-        `<div class="t-title">${fmt.date(ref.points[idx][xKey], { year: "numeric", month: "short", day: "numeric" })}</div>${rows}`,
+        `<div class="t-title">${fmt.date(nearest(ref)[xKey], { year: "numeric", month: "short", day: "numeric" })}</div>${rows}`,
         (x / width) * container.clientWidth,
         (height / 3),
       );

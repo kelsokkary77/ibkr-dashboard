@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
@@ -17,12 +17,19 @@ from starlette.requests import Request
 from .config import REPO_ROOT, load_settings
 from .providers import ProviderError, describe_providers
 from .providers.flex import describe_setup as flex_setup
+from .scorecard import ScorecardService
 from .service import DashboardService
 
 FRONTEND_DIR = REPO_ROOT / "frontend"
 
 settings = load_settings()
 service = DashboardService(settings)
+# Read-only side panel: verdicts for our own holdings, pulled from the sibling
+# stock-scorecard app. It keeps its own disk cache and background worker, so a
+# slow or missing scorecard app never slows a dashboard request down.
+scorecard = ScorecardService(
+    settings, positions=lambda: service.dashboard()["positions"]
+)
 
 app = FastAPI(
     title="IBKR Portfolio Dashboard",
@@ -191,20 +198,101 @@ def benchmarks(
     return service.benchmarks(wanted, force=refresh)
 
 
+@app.get("/api/scorecard", tags=["scorecard"])
+def scorecard_report() -> Any:
+    """Per-holding scorecard verdicts, cached on disk and refreshed in the back.
+
+    Returns the frontend contract document. Missing or stale holdings are
+    queued for the background worker before returning, so repeated polls fill
+    the chips in without ever waiting on the scorecard app.
+    """
+    try:
+        return scorecard.snapshot()
+    except ProviderError as exc:
+        return _fail(exc)
+    except Exception as exc:  # noqa: BLE001 - a side panel must never 500 the page
+        return JSONResponse(status_code=502, content={"error": str(exc)})
+
+
+@app.post("/api/scorecard/refresh", tags=["scorecard"])
+def scorecard_refresh() -> Any:
+    """Mark every holding stale and start refetching; returns immediately."""
+    try:
+        return scorecard.refresh()
+    except ProviderError as exc:
+        return _fail(exc)
+    except Exception as exc:  # noqa: BLE001 - see scorecard_report
+        return JSONResponse(status_code=502, content={"error": str(exc)})
+
+
 # ------------------------------------------------------------------- frontend
+
+# The page and its modules are edited on disk between runs, so a browser must
+# never serve a remembered copy of them: "no-cache" still lets it keep the
+# bytes, it just revalidates (ETag/Last-Modified) on every use.
+NO_CACHE = {"Cache-Control": "no-cache, must-revalidate"}
+
+
+class NoCacheStaticFiles(StaticFiles):
+    async def get_response(self, path: str, scope: Any) -> Response:
+        response = await super().get_response(path, scope)
+        response.headers.update(NO_CACHE)
+        return response
+
+
+def _asset_version() -> str:
+    """A stamp that changes whenever any frontend file is edited."""
+    try:
+        newest = max(f.stat().st_mtime for f in FRONTEND_DIR.iterdir() if f.is_file())
+    except (OSError, ValueError):  # pragma: no cover - empty/missing dir
+        newest = 0.0
+    return str(int(newest))
+
+
+@app.get("/api/asset-version", tags=["meta"])
+def asset_version() -> dict[str, str]:
+    """The frontend build the server currently has on disk.
+
+    The page compares this with the stamp baked into its own HTML: if they
+    differ, the browser is running a remembered copy and the page reloads
+    itself onto the current build.
+    """
+    return {"version": _asset_version()}
+
+
+@app.get("/static/app.js", include_in_schema=False)
+def app_module() -> Response:
+    """app.js's import of ./charts.js carries no query string of its own.
+
+    That made the two files cache independently: the page could pick up a new
+    app.js while the browser kept serving a months-old charts.js from its
+    store, which is why freshly shipped chart changes never appeared. Re-stamp
+    the import on the way out so the pair always loads together.
+    """
+    source = FRONTEND_DIR / "app.js"
+    if not source.is_file():
+        raise HTTPException(status_code=404, detail="frontend/app.js is missing")
+    text = source.read_text(encoding="utf-8").replace(
+        '"./charts.js"', f'"./charts.js?v={_asset_version()}"'
+    )
+    return Response(text, media_type="text/javascript", headers=NO_CACHE)
 
 
 @app.get("/", include_in_schema=False)
-def index() -> FileResponse:
+def index() -> HTMLResponse:
     page = FRONTEND_DIR / "index.html"
     if not page.is_file():
         raise HTTPException(status_code=500, detail="frontend/index.html is missing")
-    return FileResponse(page)
+    # Fill in the ?v= stamp the HTML asks for. Browsers -- Safari above all --
+    # will otherwise keep serving a remembered copy of app.js/styles.css long
+    # after the file on disk changed, so the page runs last week's code.
+    html = page.read_text(encoding="utf-8").replace("{{ASSET_VERSION}}", _asset_version())
+    return HTMLResponse(html, headers=NO_CACHE)
 
 
 if FRONTEND_DIR.is_dir():
     app.mount(
-        "/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static"
+        "/static", NoCacheStaticFiles(directory=str(FRONTEND_DIR)), name="static"
     )
 
 

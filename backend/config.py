@@ -92,6 +92,17 @@ class Settings:
     # the honest option. 0 means "not set" and the tile that uses it says so.
     total_deposited: float = 0.0
 
+    # --- Scorecard (read-only, sibling "stock-scorecard" app) ---
+    # That app is a stdlib HTTP server that scores US-listed stocks; it
+    # normally listens on 127.0.0.1:8765. Nothing here depends on it being
+    # up: the dashboard works without it, the scorecard panel just says so.
+    scorecard_url: str = "http://127.0.0.1:8765"
+    # One /api/analyze call can spend 20-40s pulling SEC + insider data.
+    scorecard_timeout_seconds: int = 60
+    # Verdicts move slowly; refresh each holding about once a day rather than
+    # on every poll of the dashboard.
+    scorecard_ttl_hours: float = 20.0
+
     # --- HTTP Basic Auth --- only enabled when both are set. Needed once this
     # server is reachable from anywhere but localhost (e.g. over Tailscale),
     # since nothing else here checks who is asking.
@@ -144,6 +155,11 @@ def load_settings(env_file: Path | None = None) -> Settings:
         base_currency=os.environ.get("IBKR_BASE_CURRENCY", "USD").upper(),
         autosync_on_start=_env_bool("IBKR_AUTOSYNC_ON_START", True),
         total_deposited=_env_float("IBKR_TOTAL_DEPOSITED", 0.0),
+        scorecard_url=os.environ.get(
+            "SCORECARD_URL", "http://127.0.0.1:8765"
+        ).strip().rstrip("/"),
+        scorecard_timeout_seconds=_env_int("SCORECARD_TIMEOUT_SECONDS", 60),
+        scorecard_ttl_hours=_env_float("SCORECARD_TTL_HOURS", 20.0),
         auth_username=os.environ.get("IBKR_AUTH_USERNAME", "").strip(),
         auth_password=os.environ.get("IBKR_AUTH_PASSWORD", "").strip(),
     )

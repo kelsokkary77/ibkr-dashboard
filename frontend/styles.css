@@ -536,6 +536,215 @@ td.desc { color: var(--text-secondary); font-weight: 400; max-width: 260px; over
   font-size: 11px;
 }
 
+/* --------------------------------------------------------------- scorecard */
+
+/* The scorecard layer is additive: if its API is missing or offline, only
+   these blocks change and the rest of the dashboard renders as usual. */
+
+.scorecard-head { white-space: normal; }
+.scorecard-cell { min-width: 116px; vertical-align: top; }
+.scorecard-cell .dev-line {
+  display: block;
+  margin-top: 3px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.verdict-chip {
+  display: inline-block;
+  padding: 1px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-sunken);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.65;
+  white-space: nowrap;
+}
+.verdict-chip.good {
+  color: var(--delta-up);
+  border-color: color-mix(in srgb, var(--delta-up) 40%, transparent);
+  background: color-mix(in srgb, var(--delta-up) 12%, transparent);
+}
+.verdict-chip.neutral { color: var(--text-secondary); }
+.verdict-chip.warn {
+  color: var(--text-primary);
+  border-color: color-mix(in srgb, var(--warning) 60%, transparent);
+  background: color-mix(in srgb, var(--warning) 18%, transparent);
+}
+.verdict-chip.bad {
+  color: var(--delta-down);
+  border-color: color-mix(in srgb, var(--delta-down) 40%, transparent);
+  background: color-mix(in srgb, var(--delta-down) 12%, transparent);
+}
+.verdict-chip.muted { color: var(--text-muted); font-weight: 500; }
+
+.holding-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-primary);
+  font: inherit;
+  font-weight: 600;
+  text-decoration: underline dotted var(--axis);
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.holding-link:hover:not(:disabled) {
+  background: none;
+  color: var(--series-1);
+}
+
+.scorecard-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-sunken);
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+.scorecard-notice-text { min-width: 0; overflow-wrap: anywhere; }
+.scorecard-notice code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.scorecard-progress {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 2px 0 14px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.scorecard-progress .track {
+  flex: 1;
+  min-width: 80px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--surface-sunken);
+  overflow: hidden;
+}
+.scorecard-progress .fill {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--series-1);
+  transition: width 0.3s ease;
+}
+
+.scorecard-tiles { margin-top: 4px; }
+.scorecard-tiles .tile .value { font-variant-numeric: tabular-nums; }
+
+.scorecard-table-wrap { margin: 14px -20px 0; }
+table.scorecard-table { min-width: 460px; }
+.scorecard-table tbody tr:hover { background: transparent; }
+.scorecard-table td { vertical-align: middle; }
+.scorecard-name {
+  color: var(--text-primary);
+  font-weight: 600;
+  text-decoration: none;
+}
+.scorecard-name:hover { color: var(--series-1); text-decoration: underline; }
+.scorecard-empty { margin: 10px 0 0; }
+
+/* Scorecard block at the top of the drill-down panel. */
+.drilldown-scorecard {
+  margin: 0 0 16px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--grid);
+}
+.drilldown-scorecard[hidden] { display: none; }
+.scorecard-panel-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  margin-bottom: 10px;
+}
+.scorecard-panel-head h4 { margin: 0; font-size: 0.9rem; font-weight: 600; }
+.scorecard-panel-head .spacer { flex: 1; }
+.scorecard-checked { font-size: 11.5px; color: var(--text-muted); }
+.scorecard-stale {
+  padding: 0 7px;
+  border: 1px solid color-mix(in srgb, var(--warning) 55%, transparent);
+  border-radius: 999px;
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--warning) 18%, transparent);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+.scorecard-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 10px 16px;
+}
+.scorecard-fact { min-width: 0; }
+.scorecard-fact .label {
+  display: block;
+  margin-bottom: 2px;
+  font-size: 11px;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+.scorecard-fact .val { font-size: 13px; color: var(--text-primary); }
+.scorecard-flags-wrap {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin-top: 12px;
+}
+.scorecard-flags-wrap > .label {
+  flex: 0 0 auto;
+  padding-top: 2px;
+  font-size: 11px;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+.scorecard-flags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  min-width: 0;
+}
+.scorecard-flags li {
+  max-width: 100%;
+  padding: 1px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-sunken);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+.scorecard-flags-none { padding-top: 1px; color: var(--text-muted); font-size: 12px; }
+.scorecard-report {
+  display: inline-block;
+  margin-top: 12px;
+  color: var(--series-1);
+  font-size: 12.5px;
+  text-decoration: none;
+}
+.scorecard-report:hover { text-decoration: underline; }
+
+@media (max-width: 900px) {
+  .scorecard-table-wrap { margin-left: -20px; margin-right: -20px; }
+  .scorecard-facts { grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); }
+}
+
 footer.foot {
   color: var(--text-muted);
   font-size: 12px;

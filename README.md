@@ -22,11 +22,34 @@ and never places orders — every IBKR call it makes is read-only.
 | **Sector allocation** | Donut of market value by real sector (Technology, Healthcare, ...), covering every position — click a slice or legend entry to see the holdings in it |
 | **P&L by position** | Diverging columns — gains up, losses down, on one shared scale — every position |
 | **Cost basis vs. market value** | Two columns per holding — what was paid next to what it's worth now — every position |
-| **Open positions** | Sortable table: quantity, mark, average cost, market value, weight, P&L, return |
+| **Open positions** | Sortable table: quantity, mark, average cost, market value, weight, P&L, return, plus the Stock Scorecard verdict for each holding |
+| **Scorecard review** | How much of the book the Stock Scorecard app covers, what it would avoid, what trades above its own value, and your US-situs exposure against the $60,000 estate-tax threshold |
 | **Cash balances** | Per-currency balance, base-currency equivalent, share of cash |
 | **Recent trades** | Date, side, quantity, price, proceeds, commission, realized P&L |
 
 Every chart has a **Table** toggle, so no number is reachable only through color.
+
+---
+
+## Stock Scorecard verdicts (optional)
+
+If the [Stock Scorecard](../stock-scorecard) app is running on this machine, the
+dashboard also shows what that app makes of each stock you hold: its verdict
+(Attractive, Fair, Hold, Stretched, Overpriced, Avoid...), how far the price sits
+from the app's own estimate of value, a quality score, the Sharia screen, whether
+the company is US-domiciled for estate-tax purposes, the next earnings date, and
+recent insider buying and selling. Click a holding in **Open positions** for the
+details, or "Open the full report" to jump to the scorecard page for that stock.
+
+Nothing changes if the scorecard is not running: the dashboard shows a quiet
+"scorecard app is not running" note in the review card and leaves everything else
+as it was. Verdicts are cached for 20 hours and refreshed in the background, one
+stock at a time, so the first load after a refresh shows "checking..." chips
+that fill in over a few minutes.
+
+Only S&P 500 names carry a verdict, because that is what the scorecard app scores;
+non-US listings and non-USD positions show "not scored" and no verdict, while
+still showing price, earnings date and insider activity when available.
 
 ---
 
