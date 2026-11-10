@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
@@ -13,7 +14,7 @@ import httpx
 from . import analytics
 from . import live_prices as live_provider
 from .config import Settings
-from .models import PortfolioSnapshot
+from .models import PortfolioSnapshot, Position
 from .providers import ProviderError, get_provider
 from .providers import benchmarks as benchmarks_provider
 from .providers import prices as prices_provider
@@ -36,12 +37,23 @@ PRICE_FETCH_WORKERS = 6
 # Quotes are small, independent GETs; the same small pool that keeps the price
 # history quick is more than enough for 38 tickers.
 LIVE_FETCH_WORKERS = 6
+# Yahoo usually answers in a few hundred milliseconds. These bounds exist so a
+# wedged feed costs seconds, never the two minutes that 38 tickers at a 15 s
+# timeout would: the page would rather show the statement's numbers.
+LIVE_QUOTE_TIMEOUT = 6.0
+LIVE_BUILD_DEADLINE_SECONDS = 25.0
+# How long a second tab waits for the first tab's revaluation before it builds
+# its own, so two callers never fetch the same 38 quotes side by side.
+LIVE_BUILD_WAIT_SECONDS = 25.0
 
 
 def _yahoo_get(url: str) -> dict[str, Any]:
     """One GET against Yahoo's public chart endpoint."""
     response = httpx.get(
-        url, headers=prices_provider._HEADERS, timeout=15.0, follow_redirects=True
+        url,
+        headers=prices_provider._HEADERS,
+        timeout=httpx.Timeout(LIVE_QUOTE_TIMEOUT, connect=4.0),
+        follow_redirects=True,
     )
     response.raise_for_status()
     return response.json()
@@ -58,6 +70,9 @@ class DashboardService:
         # tabs poll it, so the result is shared until it goes stale.
         self._live_lock = threading.Lock()
         self._live_cache: dict[str, Any] | None = None
+        # Set while a revaluation is being built, so concurrent pollers share
+        # one build instead of each paying for 38 quotes.
+        self._live_building: threading.Event | None = None
         self._live_cache_at: datetime | None = None
         self._live_cache_stamp: str | None = None
 
@@ -154,25 +169,56 @@ class DashboardService:
         if not self.settings.live_prices or self.settings.provider == "demo":
             return disabled
         snapshot = self.store.latest_snapshot()
-        if snapshot is None:
+        if snapshot is None or snapshot.provider == "demo":
             return disabled
 
         now = datetime.now(timezone.utc)
-        with self._live_lock:
-            fresh = (
-                self._live_cache is not None
-                and self._live_cache_at is not None
-                and self._live_cache_stamp == snapshot.fetched_at
-                and (now - self._live_cache_at).total_seconds()
-                < max(30, int(self.settings.live_refresh_seconds))
-            )
-            if fresh:
-                return self._live_cache  # type: ignore[return-value]
+        ttl = max(30, int(self.settings.live_refresh_seconds))
+        for _ in range(2):
+            with self._live_lock:
+                cached = self._live_cache
+                if (
+                    cached is not None
+                    and self._live_cache_stamp == snapshot.fetched_at
+                    and self._live_cache_at is not None
+                    and (now - self._live_cache_at).total_seconds() < ttl
+                ):
+                    return cached
+                owner = self._live_building is None
+                building = self._live_building
+                if owner:
+                    building = threading.Event()
+                    self._live_building = building
+            if owner:
+                break
+            # Another tab is already paying for this. Wait for its answer, then
+            # take the cache (or build here if that attempt failed).
+            assert building is not None
+            building.wait(timeout=LIVE_BUILD_WAIT_SECONDS)
+
+        try:
+            # Built outside the lock: a slow feed must never stall a sync or a
+            # second poller behind a held mutex.
             payload = self._build_live(snapshot, fetch_json, now)
+        except Exception as exc:  # noqa: BLE001 - the poller must not 500
+            assert building is not None
+            with self._live_lock:
+                self._live_building = None
+            building.set()
+            return {
+                "enabled": False,
+                "live": None,
+                "dashboard": None,
+                "warning": str(exc),
+            }
+
+        with self._live_lock:
             self._live_cache = payload
             self._live_cache_at = now
             self._live_cache_stamp = snapshot.fetched_at
-            return payload
+            self._live_building = None
+        building.set()
+        return payload
 
     def _build_live(
         self,
@@ -187,11 +233,18 @@ class DashboardService:
 
         quotes: dict[str, live_provider.Quote] = {}
         failures: list[dict] = []
+        deadline = time.monotonic() + LIVE_BUILD_DEADLINE_SECONDS
         if snapshot.positions:
             workers = max(1, min(LIVE_FETCH_WORKERS, len(snapshot.positions)))
+
+            def quote_one(position: Position) -> live_provider.Quote:
+                if time.monotonic() > deadline:
+                    raise live_provider.QuoteError("timed out")
+                return live_provider.fetch_quote(position, get_json)
+
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 futures = {
-                    pool.submit(live_provider.fetch_quote, position, get_json): position
+                    pool.submit(quote_one, position): position
                     for position in snapshot.positions
                 }
                 for future in as_completed(futures):
@@ -209,7 +262,9 @@ class DashboardService:
         )
         points = self._nav_points(snapshot)
         last_close = points[-1] if points else None
-        valuation = live_provider.revalue(snapshot, quotes, fx, last_close, now)
+        valuation = live_provider.revalue(
+            snapshot, quotes, fx, last_close, now, base=base
+        )
 
         revalued = self._revalued_snapshot(snapshot, valuation)
         # The hero's change line is "since the last close", so it moves with
@@ -293,6 +348,11 @@ class DashboardService:
         live.summary.net_liquidation = valuation.nav
         live.summary.securities_gross_value = valuation.securities
         live.summary.total_cash = valuation.cash
+        # The hero prints this next to live weights and a live positions table,
+        # so it has to be the live sum of the rows, not the statement's.
+        live.summary.unrealized_pnl = sum(
+            float(p.unrealized_pnl or 0.0) for p in live.positions
+        )
         return live
 
     # --------------------------------------------------------------- benchmarks

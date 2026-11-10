@@ -135,3 +135,17 @@ def test_a_missing_fx_rate_keeps_the_synced_value():
     live = revalue(snap, {"OR": _q(120.0, cur="EUR")}, {}, None, _now())
     assert live.positions[0]["market_value"] == 1000.0
     assert live.missing[0]["reason"].startswith("no EUR")
+
+
+def test_an_unmapped_venue_gets_no_candidate_at_all():
+    # A venue we cannot map is the SMH trap in waiting: the bare ticker is a
+    # different instrument, and currency + band checks can miss a namesake.
+    position = Position(symbol="XYZ", exchange="MEXI", currency="MXN",
+                        quantity=10, mark_price=100.0, market_value=1000.0)
+    assert quote_candidates(position) == []
+
+
+def test_a_quiet_feed_after_the_close_reads_closed():
+    # 90 minutes after the US close the quotes still carry today's date.
+    quote = _q(90.0, ts=_dt(2026, 11, 10, 21, 0))
+    assert market_state({"A": quote}, _dt(2026, 11, 10, 22, 30)) == "closed"

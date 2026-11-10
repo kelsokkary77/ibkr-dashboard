@@ -101,6 +101,10 @@ async function loadDashboard({ refresh = false } = {}) {
     }
     state.data = body;
     state.currency = body.base_currency || "USD";
+    // A new statement owns the page: the old live overlay (and its "since"
+    // date) would otherwise label settled numbers with yesterday's prices.
+    state.live = null;
+    liveGoodAt = null;
     clearError();
     render();
     startLivePolling();
@@ -120,16 +124,34 @@ async function loadDashboard({ refresh = false } = {}) {
  * History stays settled: the chart, the returns and the scorecard are not
  * redrawn from this payload.
  */
-const LIVE_POLL_MS = 60 * 1000;
+// The server names its own cadence; until the first reply lands, one minute.
+let livePollMs = 60 * 1000;
 let liveTimer = null;
+let liveInFlight = false;
+let liveGoodAt = null; // last time prices actually arrived, for the failed chip
 
 function startLivePolling() {
   refreshLive();
-  if (!liveTimer) liveTimer = setInterval(refreshLive, LIVE_POLL_MS);
+  if (!liveTimer) liveTimer = setInterval(refreshLive, livePollMs);
+}
+
+function scheduleLivePoll() {
+  if (liveTimer) clearInterval(liveTimer);
+  liveTimer = setInterval(refreshLive, livePollMs);
 }
 
 async function refreshLive() {
-  if (document.visibilityState === "hidden" || !state.data) return;
+  // One request at a time: a slow build must not pile up behind itself.
+  if (liveInFlight || document.visibilityState === "hidden" || !state.data) return;
+  liveInFlight = true;
+  try {
+    await pullLive();
+  } finally {
+    liveInFlight = false;
+  }
+}
+
+async function pullLive() {
   let res;
   let body;
   try {
@@ -137,7 +159,7 @@ async function refreshLive() {
     body = await res.json();
   } catch {
     // A dead feed is a state, not a page failure: keep the numbers on screen.
-    renderLiveChip({ market: "failed", as_of: state.live?.as_of || null });
+    renderLiveChip({ market: "failed", as_of: liveGoodAt });
     return;
   }
   if (!res.ok || !body.enabled || !body.live || !body.dashboard) {
@@ -149,10 +171,23 @@ async function refreshLive() {
   const revaluedAt = Date.parse(body.live.snapshot?.fetched_at || 0);
   const shownAt = Date.parse(state.data.fetched_at || 0);
   if (revaluedAt && shownAt && revaluedAt < shownAt) return;
+  if (revaluedAt && shownAt && revaluedAt > shownAt) {
+    // The statement moved under us: the chart and the scorecard on screen
+    // belong to the old snapshot, so repaint the whole page, not just prices.
+    state.live = null;
+    await loadDashboard();
+    return;
+  }
 
   state.live = body.live;
   state.data = body.dashboard;
   state.currency = body.dashboard.base_currency || state.currency;
+  liveGoodAt = body.live.as_of || liveGoodAt;
+  const cadence = Number(body.live.refresh_seconds) * 1000;
+  if (cadence >= 5000 && cadence !== livePollMs) {
+    livePollMs = cadence;
+    scheduleLivePoll();
+  }
   repaintLive();
   renderLiveChip(body.live);
 }
@@ -184,6 +219,10 @@ function renderLiveChip(live) {
   const txt = chip.querySelector(".txt");
   const kind = live.market;
   chip.className = `chip live-chip ${kind}`;
+  const missing = (live.missing || []).map((row) => row.symbol);
+  chip.title = missing.length
+    ? `No live price for ${missing.join(", ")} — those rows still show the statement value`
+    : "";
   const clock = (iso) => {
     const at = iso ? new Date(iso) : null;
     return at && !Number.isNaN(at.getTime())
@@ -191,7 +230,13 @@ function renderLiveChip(live) {
       : "";
   };
   if (kind === "closed") {
-    const day = live.last_close?.as_of;
+    // The newest quote is the session that actually priced this book; the
+    // statement date would point at the previous close and read as fresher.
+    const newest = (live.quotes || []).reduce(
+      (best, q) => (!best || (q.quote_time || "") > best ? q.quote_time || best : best),
+      null
+    );
+    const day = newest || live.last_close?.as_of;
     txt.textContent = day
       ? `Market closed · last prices ${fmt.date(day, { month: "short", day: "numeric" })}`
       : "Market closed";
@@ -1295,8 +1340,16 @@ function renderPositionsTable(d) {
     return `<th class="sortable" data-key="${c.key}"${sortAttr}>${c.label}<span class="arrow">${arrow}</span></th>`;
   }).join("");
 
+  // Rows without a live quote keep the statement value; say so on the row
+  // itself, not only in the chip's tooltip.
+  const stale = new Set((state.live?.missing || []).map((row) => row.symbol));
   const body = rows
-    .map((r) => `<tr>${POSITION_COLUMNS.map((c) => cell(r, c)).join("")}</tr>`)
+    .map((r) => {
+      const tag = stale.has(r.symbol)
+        ? ' class="no-live" title="No live price — showing the statement value"'
+        : "";
+      return `<tr${tag}>${POSITION_COLUMNS.map((c) => cell(r, c)).join("")}</tr>`;
+    })
     .join("");
 
   $("#positions-table").innerHTML =

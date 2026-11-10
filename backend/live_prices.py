@@ -53,6 +53,9 @@ PLAUSIBLE_BAND = 0.40
 # Beyond this age a quote is reported as delayed-but-not-current; the page says
 # "market closed" rather than pretending the number is live.
 MAX_QUOTE_AGE_MINUTES = 45
+# A quote older than this is not a live price any more: after the close the
+# feed simply stops, so an all-quiet book reads "closed", not "delayed".
+MARKET_QUIET_MINUTES = 20
 
 
 class QuoteError(Exception):
@@ -73,16 +76,24 @@ def quote_candidates(position: Position) -> list[str]:
     """Yahoo tickers worth trying for one position, best guess first.
 
     A venue with a known Yahoo suffix forbids the bare ticker: that fallback is
-    exactly how a London ETF would be valued from its US namesake.
+    exactly how a London ETF would be valued from its US namesake. A venue we
+    do not know gets no candidate at all -- guessing the bare ticker is how a
+    foreign line quietly picks up an American namesake whose price happens to
+    sit inside the plausible band.
     """
     venue = str(position.exchange or "").strip().upper()
-    every = candidate_tickers(
-        position.symbol, position.exchange or "", position.currency or "USD"
-    )
     suffix = EXCHANGE_SUFFIX.get(venue)
     if suffix:
-        return [ticker for ticker in every if ticker.endswith(suffix)]
-    return every
+        return [
+            ticker
+            for ticker in candidate_tickers(
+                position.symbol, position.exchange or "", position.currency or "USD"
+            )
+            if ticker.endswith(suffix)
+        ]
+    if venue in US_VENUES:
+        return [position.symbol.upper()]
+    return []
 
 
 def _quote_meta(payload: dict) -> dict:
@@ -204,7 +215,9 @@ def market_state(quotes: dict[str, Quote], now: datetime) -> str:
     """``"open"``, ``"closed"`` or ``"failed"`` -- what the chip should say.
 
     Closed is a state of the world, not an error: on a weekend every quote is
-    from Friday's session and the page should say so calmly.
+    from Friday's session and the page should say so calmly. The same is true
+    of the hours after tonight's close, when the quotes still carry today's
+    date but stopped moving -- an all-quiet feed is closed, not live.
     """
     if not quotes:
         return "failed"
@@ -219,7 +232,10 @@ def market_state(quotes: dict[str, Quote], now: datetime) -> str:
             continue
     if not stamps:
         return "failed"
-    return "closed" if all(stamp.date() < today for stamp in stamps) else "open"
+    if all(stamp.date() < today for stamp in stamps):
+        return "closed"
+    quiet_minutes = (now - max(stamps)).total_seconds() / 60.0
+    return "closed" if quiet_minutes > MARKET_QUIET_MINUTES else "open"
 
 
 def _fx_rate(currency: str, base: str, fx: dict[str, float]) -> float | None:
@@ -235,6 +251,7 @@ def revalue(
     fx: dict[str, float],
     last_close: NavPoint | None,
     now: datetime,
+    base: str | None = None,
 ) -> LiveValuation:
     """Mark the synced book at live prices without inventing or losing money.
 
@@ -243,7 +260,7 @@ def revalue(
     the live NAV keeps that residual instead of restarting the total from the
     parts -- otherwise the hero would step down the first time live data lands.
     """
-    base = str(snapshot.summary.base_currency or "USD").strip().upper()
+    base = str(base or snapshot.summary.base_currency or "USD").strip().upper()
     synced_secs = sum(float(p.market_value or 0.0) for p in snapshot.positions)
     synced_cash = sum(float(c.amount_base or 0.0) for c in snapshot.cash)
     residual = float(snapshot.summary.net_liquidation or 0.0) - synced_secs - synced_cash

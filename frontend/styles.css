@@ -171,6 +171,10 @@ header.top h1 {
 .live-chip.failed { color: var(--text-muted); }
 .live-chip.failed .dot { background: var(--text-muted); opacity: .45; }
 
+/* A holding without a live quote keeps the statement value; the row says so
+ * quietly instead of pretending the number is today's. */
+#positions-table tr.no-live td { opacity: .55; }
+
 button {
   font: inherit;
   color: var(--text-primary);
