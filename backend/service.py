@@ -211,11 +211,17 @@ class DashboardService:
         last_close = points[-1] if points else None
         valuation = live_provider.revalue(snapshot, quotes, fx, last_close, now)
 
+        revalued = self._revalued_snapshot(snapshot, valuation)
+        # The hero's change line is "since the last close", so it moves with
+        # the live NAV instead of repeating the statement's own day change.
+        revalued.summary.day_change = valuation.change_since_last_close
+        revalued.summary.day_change_pct = (
+            valuation.change_since_last_close / abs(last_close.nav) * 100.0
+            if last_close and last_close.nav
+            else 0.0
+        )
         payload = self._decorate(
-            analytics.build_dashboard(
-                self._revalued_snapshot(snapshot, valuation), nav_points=points
-            ),
-            snapshot,
+            analytics.build_dashboard(revalued, nav_points=points), snapshot
         )
 
         # Revalue reports every position it could not price; the fetch loop's

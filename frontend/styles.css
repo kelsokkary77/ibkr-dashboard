@@ -162,6 +162,15 @@ header.top h1 {
 .chip .dot.demo { background: var(--warning); }
 .chip .dot.err  { background: var(--critical); }
 
+/* The delayed-price chip sits under the hero figure: it says how old the
+ * prices are, never that they are live. Closed is neutral, not an alarm. */
+.live-chip { margin-top: 6px; font-variant-numeric: tabular-nums; }
+.live-chip .dot { background: var(--good); }
+.live-chip.closed { color: var(--text-muted); }
+.live-chip.closed .dot { background: var(--text-muted); }
+.live-chip.failed { color: var(--text-muted); }
+.live-chip.failed .dot { background: var(--text-muted); opacity: .45; }
+
 button {
   font: inherit;
   color: var(--text-primary);

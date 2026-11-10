@@ -9,6 +9,9 @@ const state = {
   navCompare: false,
   benchmarks: null, // market closes; refreshed on sync and when the tab returns
   benchmarksFetchedAt: 0, // when that copy was pulled, so a stale tab can refresh
+  // The last successful /api/live reply: delayed prices between syncs, plus
+  // the "since <date>" reference they are measured against.
+  live: null,
   allocationDim: "by_asset_class",
   positionSort: { key: "market_value", dir: "desc" },
   views: {}, // chartId -> "chart" | "table"
@@ -100,11 +103,107 @@ async function loadDashboard({ refresh = false } = {}) {
     state.currency = body.base_currency || "USD";
     clearError();
     render();
+    startLivePolling();
   } catch (err) {
     showError(`Could not reach the dashboard server: ${err.message}`);
   } finally {
     setBusy(false);
   }
+}
+
+/* ------------------------------------------------------- delayed prices
+ * Flex statements are the official record but only move on a sync, so between
+ * syncs the page marks the same book at Yahoo's ~15-minute-delayed quotes.
+ * The server does the arithmetic and hands back a whole dashboard payload, so
+ * everything derived from positions (weights, winners, the donut) is
+ * recomputed from the same live book instead of two vintages of the account.
+ * History stays settled: the chart, the returns and the scorecard are not
+ * redrawn from this payload.
+ */
+const LIVE_POLL_MS = 60 * 1000;
+let liveTimer = null;
+
+function startLivePolling() {
+  refreshLive();
+  if (!liveTimer) liveTimer = setInterval(refreshLive, LIVE_POLL_MS);
+}
+
+async function refreshLive() {
+  if (document.visibilityState === "hidden" || !state.data) return;
+  let res;
+  let body;
+  try {
+    res = await fetch("/api/live", { cache: "no-store" });
+    body = await res.json();
+  } catch {
+    // A dead feed is a state, not a page failure: keep the numbers on screen.
+    renderLiveChip({ market: "failed", as_of: state.live?.as_of || null });
+    return;
+  }
+  if (!res.ok || !body.enabled || !body.live || !body.dashboard) {
+    renderLiveChip(null);
+    return;
+  }
+  // A sync landed after this revaluation was built: the page on screen is
+  // newer than the prices, and must not be walked backwards.
+  const revaluedAt = Date.parse(body.live.snapshot?.fetched_at || 0);
+  const shownAt = Date.parse(state.data.fetched_at || 0);
+  if (revaluedAt && shownAt && revaluedAt < shownAt) return;
+
+  state.live = body.live;
+  state.data = body.dashboard;
+  state.currency = body.dashboard.base_currency || state.currency;
+  repaintLive();
+  renderLiveChip(body.live);
+}
+
+/* Everything that reads positions, and nothing that reads history. */
+function repaintLive() {
+  const d = state.data;
+  renderHeader(d);
+  renderHero(d);
+  renderAllocation(d);
+  renderHoldings(d);
+  renderPositionWeight(d);
+  renderSectorAllocation(d);
+  renderPnl(d);
+  renderCostBasisVsValue(d);
+  renderPositionsTable(d);
+  renderCashTable(d);
+  renderFooter(d);
+}
+
+function renderLiveChip(live) {
+  const chip = $("#chip-live");
+  if (!chip) return;
+  if (!live) {
+    chip.hidden = true;
+    return;
+  }
+  chip.hidden = false;
+  const txt = chip.querySelector(".txt");
+  const kind = live.market;
+  chip.className = `chip live-chip ${kind}`;
+  const clock = (iso) => {
+    const at = iso ? new Date(iso) : null;
+    return at && !Number.isNaN(at.getTime())
+      ? at.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" })
+      : "";
+  };
+  if (kind === "closed") {
+    const day = live.last_close?.as_of;
+    txt.textContent = day
+      ? `Market closed · last prices ${fmt.date(day, { month: "short", day: "numeric" })}`
+      : "Market closed";
+    return;
+  }
+  if (kind === "failed") {
+    const last = clock(live.as_of);
+    txt.textContent = last ? `Prices unavailable · last ${last}` : "Prices unavailable";
+    return;
+  }
+  const at = clock(live.as_of);
+  txt.textContent = at ? `Delayed ~15 min · updated ${at}` : "Delayed ~15 min";
 }
 
 function setBusy(busy) {
@@ -204,13 +303,22 @@ function renderHero(d) {
   const asOfDate = d.nav.end_date || (d.nav.points && d.nav.points.length
     ? d.nav.points[d.nav.points.length - 1].as_of
     : null);
-  $("#hero-asof").textContent = asOfDate ? `as of ${fmt.date(asOfDate, { month: "short", day: "numeric", year: "numeric" })}` : "";
+  const liveClose = state.live?.last_close?.as_of || null;
+  $("#hero-asof").textContent = asOfDate
+    ? liveClose
+      ? `Flex close ${fmt.date(liveClose, { month: "short", day: "numeric", year: "numeric" })}`
+      : `as of ${fmt.date(asOfDate, { month: "short", day: "numeric", year: "numeric" })}`
+    : "";
 
   const delta = $("#hero-delta");
   const up = s.day_change >= 0;
   delta.className = `delta ${up ? "up" : "down"}`;
   delta.textContent = s.day_change
-    ? `${up ? "▲" : "▼"} ${fmt.currency(Math.abs(s.day_change), c)} (${fmt.signedPct(s.day_change_pct)}) vs prior close`
+    ? `${up ? "▲" : "▼"} ${fmt.currency(Math.abs(s.day_change), c)} (${fmt.signedPct(s.day_change_pct)}) ${
+        state.live?.last_close?.as_of
+          ? `since ${fmt.date(state.live.last_close.as_of, { month: "short", day: "numeric" })}`
+          : "vs prior close"
+      }`
     : "";
 
   const pnlUp = s.unrealized_pnl >= 0;
@@ -461,6 +569,7 @@ const BENCHMARK_MAX_AGE_MS = 30 * 60 * 1000;
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState !== "visible" || !state.data) return;
   ensureCurrentBuild();
+  refreshLive();
   if (Date.now() - (state.benchmarksFetchedAt || 0) < BENCHMARK_MAX_AGE_MS) return;
   ensureBenchmarksLoaded({ force: true }).then(() => render());
 });

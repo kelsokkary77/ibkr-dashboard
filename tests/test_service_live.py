@@ -96,6 +96,19 @@ def test_live_reports_a_missing_quote_without_raising(settings, store):
     assert payload["dashboard"]["summary"]["net_liquidation"] > 0
 
 
+def test_the_hero_change_follows_the_live_nav(settings, store):
+    # The page prints "since <last close>", so the change it shows has to be
+    # the live one, not the statement's own day change.
+    service = _service_with_snapshot(settings, store)
+    payload = service.live(fetch_json=_fixed_quote)
+    live = payload["live"]
+    summary = payload["dashboard"]["summary"]
+    assert summary["day_change"] == pytest.approx(live["totals"]["change_since_last_close"])
+    assert summary["day_change_pct"] == pytest.approx(
+        live["totals"]["change_since_last_close"] / live["last_close"]["nav"] * 100
+    )
+
+
 def test_live_is_disabled_when_the_setting_is_off(settings, store):
     service = _service_with_snapshot(settings, store)
     service.settings = dataclasses.replace(service.settings, live_prices=False)
