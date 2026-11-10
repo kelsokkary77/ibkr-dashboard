@@ -182,7 +182,9 @@ async function pullLive() {
   state.live = body.live;
   state.data = body.dashboard;
   state.currency = body.dashboard.base_currency || state.currency;
-  liveGoodAt = body.live.as_of || liveGoodAt;
+  // Only a build that actually priced something may move "last good"; a
+  // failed build's as_of is the moment it gave up.
+  if (body.live.market !== "failed") liveGoodAt = body.live.as_of || liveGoodAt;
   const cadence = Number(body.live.refresh_seconds) * 1000;
   if (cadence >= 5000 && cadence !== livePollMs) {
     livePollMs = cadence;
@@ -243,7 +245,9 @@ function renderLiveChip(live) {
     return;
   }
   if (kind === "failed") {
-    const last = clock(live.as_of);
+    // `live.as_of` on a failed build is the moment we tried, not the moment
+    // prices were last good. Name the last good time, or nothing at all.
+    const last = clock(liveGoodAt);
     txt.textContent = last ? `Prices unavailable · last ${last}` : "Prices unavailable";
     return;
   }
