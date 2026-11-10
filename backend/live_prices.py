@@ -183,3 +183,117 @@ def fetch_quote(
             return quote
         reasons.append(f"{ticker}: {reason}")
     raise QuoteError(reasons[-1] if reasons else "no candidate ticker")
+
+
+@dataclass
+class LiveValuation:
+    """The book marked at delayed prices, anchored to the Flex statement."""
+
+    nav: float
+    securities: float
+    cash: float
+    positions: list[dict]
+    missing: list[dict]
+    market: str
+    change_since_last_close: float
+
+
+def market_state(quotes: dict[str, Quote], now: datetime) -> str:
+    """``"open"``, ``"closed"`` or ``"failed"`` -- what the chip should say.
+
+    Closed is a state of the world, not an error: on a weekend every quote is
+    from Friday's session and the page should say so calmly.
+    """
+    if not quotes:
+        return "failed"
+    today = now.astimezone(timezone.utc).date()
+    stamps = []
+    for quote in quotes.values():
+        try:
+            stamps.append(
+                datetime.fromisoformat(quote.quote_time).astimezone(timezone.utc)
+            )
+        except (TypeError, ValueError):
+            continue
+    if not stamps:
+        return "failed"
+    return "closed" if all(stamp.date() < today for stamp in stamps) else "open"
+
+
+def _fx_rate(currency: str, base: str, fx: dict[str, float]) -> float | None:
+    if currency == base:
+        return 1.0
+    rate = fx.get(currency)
+    return float(rate) if rate else None
+
+
+def revalue(
+    snapshot: PortfolioSnapshot,
+    quotes: dict[str, Quote],
+    fx: dict[str, float],
+    last_close: NavPoint | None,
+    now: datetime,
+) -> LiveValuation:
+    """Mark the synced book at live prices without inventing or losing money.
+
+    Flex's net liquidation value is not exactly securities + cash (a small
+    residual, 0.06% on the owner's account, comes from IBKR's own rounding), so
+    the live NAV keeps that residual instead of restarting the total from the
+    parts -- otherwise the hero would step down the first time live data lands.
+    """
+    base = str(snapshot.summary.base_currency or "USD").strip().upper()
+    synced_secs = sum(float(p.market_value or 0.0) for p in snapshot.positions)
+    synced_cash = sum(float(c.amount_base or 0.0) for c in snapshot.cash)
+    residual = float(snapshot.summary.net_liquidation or 0.0) - synced_secs - synced_cash
+
+    priced: list[dict] = []
+    missing: list[dict] = []
+    securities = 0.0
+    for position in snapshot.positions:
+        quote = quotes.get(position.symbol)
+        reason = ""
+        rate = None
+        if quote is None:
+            reason = "no quote"
+        else:
+            rate = _fx_rate(quote.currency, base, fx)
+            if rate is None:
+                reason = f"no {quote.currency}/{base} rate"
+        if reason:
+            securities += float(position.market_value or 0.0)
+            priced.append({
+                "symbol": position.symbol,
+                "market_value": round(float(position.market_value or 0.0), 2),
+                "price": round(float(position.mark_price or 0.0), 4),
+                "stale": True,
+            })
+            missing.append({"symbol": position.symbol, "reason": reason})
+            continue
+        value = (
+            float(position.quantity or 0.0)
+            * float(position.multiplier or 1.0)
+            * quote.price
+            * rate
+        )
+        securities += value
+        priced.append({
+            "symbol": position.symbol,
+            "market_value": round(value, 2),
+            "price": round(quote.price, 4),
+            "stale": bool(quote.stale),
+        })
+
+    nav = residual + securities + synced_cash
+    change = nav - float(last_close.nav) if last_close is not None else 0.0
+    return LiveValuation(
+        nav=round(nav, 2),
+        securities=round(securities, 2),
+        cash=round(synced_cash, 2),
+        positions=priced,
+        missing=missing,
+        market=market_state(
+            {s: q for s, q in quotes.items() if s in {p.symbol for p in snapshot.positions}},
+            now,
+        ),
+        change_since_last_close=round(change, 2),
+    )
