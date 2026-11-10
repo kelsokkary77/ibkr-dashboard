@@ -203,6 +203,35 @@ Screen** to get an app-like icon that opens straight to the dashboard.
 **Most people want Flex.** It needs nothing running, it gives you real NAV
 history from day one, and a token cannot place trades.
 
+### Prices between statements
+
+A Flex statement is yesterday's photograph of the book, so on its own the
+dashboard would sit still until the next statement. To keep the top of the
+page current, the dashboard also asks Yahoo Finance for each holding's price
+about every five minutes and marks the book again at those prices. Yahoo's
+prices run roughly **15 minutes behind** the market.
+
+Two rules keep this honest:
+
+- **The statement is still the record.** Live prices never enter the NAV
+  history: the chart, the returns, the cost figures and the scorecard keep
+  using the statement. Only the figures derived from today's prices move —
+  the top figure, each holding's value and weight, and the allocation.
+- **The page says how old the prices are.** A small chip next to the figure
+  reads *Delayed ~15 min · updated 14:32* while the market runs,
+  *Market closed · last prices 6 Nov* at weekends and overnight, and
+  *Prices unavailable · last 14:20* if Yahoo cannot be reached — in which case
+  the statement's numbers stay on screen rather than blanks.
+
+The difference between a held position and its live price is the only place
+these numbers come from, so a spelling or listing mix-up is checked before a
+price is used: a London listing is never priced with its American namesake,
+the currency must match, and a price more than 40% away from the statement's
+mark is refused.
+
+Turn it off with `IBKR_LIVE_PRICES=false` in `.env` if you would rather the
+page only ever show settled statement data.
+
 ---
 
 ## Option A — Flex Web Service
