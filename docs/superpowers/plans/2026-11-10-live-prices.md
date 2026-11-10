@@ -222,7 +222,7 @@ git commit -m "feat: revalue the book anchored to the Flex residual"
 **Interfaces:**
 - Consumes: Tasks 1–2 (`fetch_quote`, `fetch_fx`, `revalue`, `market_state`), `DashboardService.current_snapshot`, `analytics.build_dashboard`, `self.store.nav_series`.
 - Produces:
-  - `Settings.live_prices: bool = True`, `Settings.live_refresh_seconds: int = 300` (env `IBKR_LIVE_PRICES`, `IBKR_LIVE_REFRESH_SECONDS`).
+  - `Settings.live_prices: bool = True`, `Settings.live_refresh_seconds: int = 60` (env `IBKR_LIVE_PRICES`, `IBKR_LIVE_REFRESH_SECONDS`).
   - `DashboardService.live(self, fetch_json: Callable[[str], dict] | None = None) -> dict` returning `{"enabled": bool, "live": {...}, "dashboard": {...} | None}`.
   - `DashboardService.invalidate_live(self) -> None`.
   - `GET /api/live` → the same dict, `tags=["live"]`.

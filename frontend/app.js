@@ -124,8 +124,11 @@ async function loadDashboard({ refresh = false } = {}) {
  * History stays settled: the chart, the returns and the scorecard are not
  * redrawn from this payload.
  */
-// The server names its own cadence; until the first reply lands, one minute.
-let livePollMs = 60 * 1000;
+// The server names how often it fetches new prices; the page checks a few
+// times per cycle so a fresh build lands on screen within seconds, not one
+// whole cycle later. Cache hits cost nothing.
+const LIVE_CHECK_MAX_MS = 20 * 1000;
+let livePollMs = 10 * 1000;
 let liveTimer = null;
 let liveInFlight = false;
 let liveGoodAt = null; // last time prices actually arrived, for the failed chip
@@ -186,8 +189,10 @@ async function pullLive() {
   // failed build's as_of is the moment it gave up.
   if (body.live.market !== "failed") liveGoodAt = body.live.as_of || liveGoodAt;
   const cadence = Number(body.live.refresh_seconds) * 1000;
-  if (cadence >= 5000 && cadence !== livePollMs) {
-    livePollMs = cadence;
+  const check = cadence > 0 ? Math.min(cadence, LIVE_CHECK_MAX_MS) : LIVE_CHECK_MAX_MS;
+  const next = Math.max(5000, check);
+  if (next !== livePollMs) {
+    livePollMs = next;
     scheduleLivePoll();
   }
   repaintLive();

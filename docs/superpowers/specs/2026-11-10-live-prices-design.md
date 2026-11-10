@@ -132,7 +132,7 @@ guard concerns the new path only.
 **Endpoint.** `GET /api/live` returns:
 
 ```
-{ "as_of": "...", "delayed": true, "refresh_seconds": 300,
+{ "as_of": "...", "delayed": true, "refresh_seconds": 60,
   "snapshot": {"fetched_at": "...", "as_of": "2026-11-09", "provider": "flex"},
   "market": "open" | "closed",
   "quotes": [{"symbol","ticker","price","currency","quote_time","stale"}],

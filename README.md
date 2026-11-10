@@ -208,8 +208,12 @@ history from day one, and a token cannot place trades.
 A Flex statement is yesterday's photograph of the book, so on its own the
 dashboard would sit still until the next statement. To keep the top of the
 page current, the dashboard also asks Yahoo Finance for each holding's price
-about every five minutes and marks the book again at those prices. Yahoo's
-prices run roughly **15 minutes behind** the market.
+**once a minute** and marks the book again at those prices. Yahoo's prices
+run roughly **15 minutes behind** the market, so the page moves as often as
+Yahoo's quote does — about every minute during the session, and not at all
+when the market is shut. The page re-reads the server's latest prices a few
+times per minute, so a refresh lands on screen within seconds of being
+fetched.
 
 Two rules keep this honest:
 

@@ -109,7 +109,7 @@ class Settings:
     # Off by default for the demo provider (see DashboardService.live).
     live_prices: bool = True
     # One refresh covers every open tab; the browser polls, the server decides.
-    live_refresh_seconds: int = 300
+    live_refresh_seconds: int = 60
 
     # --- HTTP Basic Auth --- only enabled when both are set. Needed once this
     # server is reachable from anywhere but localhost (e.g. over Tailscale),
@@ -169,7 +169,7 @@ def load_settings(env_file: Path | None = None) -> Settings:
         scorecard_timeout_seconds=_env_int("SCORECARD_TIMEOUT_SECONDS", 60),
         scorecard_ttl_hours=_env_float("SCORECARD_TTL_HOURS", 20.0),
         live_prices=_env_bool("IBKR_LIVE_PRICES", True),
-        live_refresh_seconds=_env_int("IBKR_LIVE_REFRESH_SECONDS", 300),
+        live_refresh_seconds=_env_int("IBKR_LIVE_REFRESH_SECONDS", 60),
         auth_username=os.environ.get("IBKR_AUTH_USERNAME", "").strip(),
         auth_password=os.environ.get("IBKR_AUTH_PASSWORD", "").strip(),
     )

@@ -1,6 +1,7 @@
 """The live-price service: caching, gating and graceful degradation."""
 
 import dataclasses
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -197,3 +198,36 @@ def test_two_pollers_share_one_quote_fetch(settings, store):
     first.join(timeout=5)
     assert second["enabled"] is True
     assert seen.count("https://query1.finance.yahoo.com/v8/finance/chart/MU") == 1
+
+
+def test_the_cache_honours_the_configured_cadence(settings, store):
+    # A one-minute cadence must really refresh after a minute; the old
+    # five-minute default must not be baked in behind it.
+    calls: list[str] = []
+
+    def get_json(url: str) -> dict:
+        calls.append(url)
+        return _fixed_quote(url)
+
+    fast = dataclasses.replace(settings, provider="flex", live_refresh_seconds=15)
+    store.save_snapshot(_snapshot())
+    service = DashboardService(fast, store)
+
+    first = service.live(fetch_json=get_json)
+    assert first["live"]["refresh_seconds"] == 15
+    spent = len(calls)
+
+    # Halfway through the cadence: still the same build, no new requests.
+    service._live_cache_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+    assert service.live(fetch_json=get_json)["live"]["as_of"] == first["live"]["as_of"]
+    assert len(calls) == spent
+
+    # Past the cadence: a fresh build, with its own requests.
+    service._live_cache_at = datetime.now(timezone.utc) - timedelta(seconds=20)
+    second = service.live(fetch_json=get_json)
+    assert len(calls) > spent
+    assert second["live"] is not first["live"]
+
+
+def test_one_minute_is_the_default_cadence():
+    assert Settings().live_refresh_seconds == 60

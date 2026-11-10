@@ -173,7 +173,7 @@ class DashboardService:
             return disabled
 
         now = datetime.now(timezone.utc)
-        ttl = max(30, int(self.settings.live_refresh_seconds))
+        ttl = max(15, int(self.settings.live_refresh_seconds))
         for _ in range(2):
             with self._live_lock:
                 cached = self._live_cache
