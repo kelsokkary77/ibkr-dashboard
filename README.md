@@ -1,6 +1,6 @@
 # IBKR Portfolio Dashboard
 
-[![IBKR dashboard](https://github.com/kelsokkary77/Dr.khaled-Elsokkary/actions/workflows/ibkr-dashboard.yml/badge.svg)](https://github.com/kelsokkary77/Dr.khaled-Elsokkary/actions/workflows/ibkr-dashboard.yml)
+[![IBKR dashboard](https://github.com/kelsokkary77/ibkr-dashboard/actions/workflows/tests.yml/badge.svg)](https://github.com/kelsokkary77/ibkr-dashboard/actions/workflows/tests.yml)
 
 A local web dashboard that syncs an Interactive Brokers account and renders it
 as tables and charts. It runs on your own machine, stores nothing in the cloud,
@@ -75,8 +75,8 @@ too old, rather than failing later with a confusing error.
 ### 2. Get the code
 
 ```bash
-git clone https://github.com/kelsokkary77/Dr.khaled-Elsokkary.git
-cd Dr.khaled-Elsokkary/ibkr_dashboard
+git clone https://github.com/kelsokkary77/ibkr-dashboard.git
+cd ibkr-dashboard
 ```
 
 No git? Download the repository as a ZIP from GitHub (**Code → Download ZIP**),
