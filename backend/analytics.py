@@ -462,3 +462,210 @@ def build_dashboard(
         "activity": trade_activity(snapshot),
         "warnings": list(snapshot.warnings),
     }
+
+
+def _trade_dict(trade: Any) -> dict[str, Any]:
+    if isinstance(trade, dict):
+        return dict(trade)
+    if hasattr(trade, "to_dict"):
+        return trade.to_dict()
+    return {
+        "trade_date": getattr(trade, "trade_date", ""),
+        "symbol": getattr(trade, "symbol", ""),
+        "side": getattr(trade, "side", ""),
+        "quantity": getattr(trade, "quantity", 0.0),
+        "price": getattr(trade, "price", 0.0),
+        "proceeds": getattr(trade, "proceeds", 0.0),
+        "commission": getattr(trade, "commission", 0.0),
+        "realized_pnl": getattr(trade, "realized_pnl", 0.0),
+        "currency": getattr(trade, "currency", "USD"),
+        "asset_class": getattr(trade, "asset_class", "STK"),
+        "account_id": getattr(trade, "account_id", ""),
+    }
+
+
+def holding_trade_summary(
+    symbol: str,
+    quantity: float,
+    all_trades: list[Any],
+    splits: list[dict] | None = None,
+    today: date | None = None,
+) -> dict[str, Any]:
+    """Split-adjusted trade markers, history table rows, and holding duration."""
+    wanted = str(symbol or "").strip().upper()
+    ref_today = today or date.today()
+    raw_all = [_trade_dict(t) for t in (all_trades or [])]
+
+    all_dates = [
+        str(t.get("trade_date") or "").strip()
+        for t in raw_all
+        if str(t.get("trade_date") or "").strip()
+    ]
+    earliest_window_date = min(all_dates) if all_dates else None
+
+    symbol_trades = [
+        t
+        for t in raw_all
+        if str(t.get("symbol") or "").strip().upper() == wanted
+        and str(t.get("trade_date") or "").strip()
+    ]
+    symbol_trades.sort(key=lambda t: str(t.get("trade_date") or ""))
+
+    valid_splits = [
+        s
+        for s in (splits or [])
+        if str(s.get("as_of") or "").strip() and float(s.get("ratio") or 0.0) > 0
+    ]
+
+    enriched: list[dict[str, Any]] = []
+    buy_count = 0
+    sell_count = 0
+    last_buy_date: str | None = None
+    net_adj_qty = 0.0
+
+    for t in symbol_trades:
+        t_date = str(t.get("trade_date") or "").strip()
+        raw_qty = float(t.get("quantity") or 0.0)
+        raw_price = float(t.get("price") or 0.0)
+        raw_side = str(t.get("side") or "").strip().upper()
+        norm_side = "SELL" if (raw_side.startswith("SELL") or raw_qty < 0) else "BUY"
+
+        factor = 1.0
+        for s in valid_splits:
+            if str(s["as_of"]) > t_date:
+                factor *= float(s["ratio"])
+
+        abs_raw_qty = abs(raw_qty)
+        adj_qty = abs_raw_qty * factor
+        adj_price = (raw_price / factor) if factor > 0 else raw_price
+
+        if norm_side == "BUY":
+            buy_count += 1
+            last_buy_date = t_date
+            net_adj_qty += adj_qty
+        else:
+            sell_count += 1
+            net_adj_qty -= adj_qty
+
+        row = dict(t)
+        row["side"] = norm_side
+        row["adj_quantity"] = round(adj_qty, 4)
+        row["adj_price"] = round(adj_price, 4)
+        row["split_factor"] = round(factor, 6)
+        enriched.append(row)
+
+    eps = max(1e-4, abs(float(quantity)) * 1e-4)
+    opening_qty = float(quantity) - net_adj_qty
+    running = opening_qty if opening_qty > eps else 0.0
+    held_since: str | None = None
+    exact = opening_qty <= eps
+
+    for row in enriched:
+        t_date = str(row["trade_date"])
+        adj_qty = float(row["adj_quantity"])
+        if row["side"] == "BUY":
+            if running <= eps and held_since is None:
+                held_since = t_date
+                exact = True
+            running += adj_qty
+        else:
+            running = max(0.0, running - adj_qty)
+            if running <= eps:
+                held_since = None
+                exact = True
+
+    def _days_since(iso_date: str | None) -> int | None:
+        if not iso_date:
+            return None
+        try:
+            return max(0, (ref_today - date.fromisoformat(iso_date)).days)
+        except ValueError:
+            return None
+
+    if exact and held_since:
+        held_days = _days_since(held_since)
+    else:
+        exact = False
+        held_since = earliest_window_date
+        held_days = _days_since(earliest_window_date)
+
+    # Aggregate same-day same-side fills into chart markers (oldest-first).
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    for row in enriched:
+        grouped[(str(row["trade_date"]), str(row["side"]))].append(row)
+
+    markers: list[dict[str, Any]] = []
+    for (m_date, m_side) in sorted(grouped.keys()):
+        items = grouped[(m_date, m_side)]
+        sum_adj_qty = sum(float(i["adj_quantity"]) for i in items)
+        sum_raw_qty = sum(abs(float(i.get("quantity") or 0.0)) for i in items)
+        avg_adj = (
+            sum(float(i["adj_quantity"]) * float(i["adj_price"]) for i in items) / sum_adj_qty
+            if sum_adj_qty > 0
+            else 0.0
+        )
+        avg_raw = (
+            sum(abs(float(i.get("quantity") or 0.0)) * float(i.get("price") or 0.0) for i in items)
+            / sum_raw_qty
+            if sum_raw_qty > 0
+            else 0.0
+        )
+        markers.append(
+            {
+                "as_of": m_date,
+                "side": m_side,
+                "quantity": round(sum_adj_qty, 4),
+                "raw_quantity": round(sum_raw_qty, 4),
+                "avg_price": round(avg_adj, 4),
+                "raw_avg_price": round(avg_raw, 4),
+                "split_adjusted": any(abs(float(i["split_factor"]) - 1.0) > 1e-6 for i in items),
+                "count": len(items),
+            }
+        )
+
+    return {
+        "holding_period": {
+            "held_since": held_since,
+            "exact": exact,
+            "held_days": held_days,
+            "earliest_window_date": earliest_window_date,
+            "last_buy_date": last_buy_date,
+            "buy_count": buy_count,
+            "sell_count": sell_count,
+        },
+        "markers": markers,
+        "trades": list(reversed(enriched)),
+    }
+
+
+def compute_ma_status(
+    bars: list[dict], current_price: float | None = None
+) -> dict[str, Any]:
+    """Latest 50-day and 200-day simple moving averages and distance vs price."""
+    closes = [float(b["close"]) for b in (bars or []) if b.get("close")]
+    price = (
+        float(current_price)
+        if current_price and float(current_price) > 0
+        else (closes[-1] if closes else None)
+    )
+    sma50 = round(sum(closes[-50:]) / 50.0, 4) if len(closes) >= 50 else None
+    sma200 = round(sum(closes[-200:]) / 200.0, 4) if len(closes) >= 200 else None
+    vs_sma50_pct = (
+        round((price / sma50 - 1.0) * 100.0, 2) if price and sma50 else None
+    )
+    vs_sma200_pct = (
+        round((price / sma200 - 1.0) * 100.0, 2) if price and sma200 else None
+    )
+    below_sma50 = (price < sma50) if price and sma50 else None
+    below_sma200 = (price < sma200) if price and sma200 else None
+    return {
+        "price": round(price, 4) if price else None,
+        "sma50": sma50,
+        "sma200": sma200,
+        "vs_sma50_pct": vs_sma50_pct,
+        "vs_sma200_pct": vs_sma200_pct,
+        "below_sma50": below_sma50,
+        "below_sma200": below_sma200,
+        "bars_count": len(closes),
+        "as_of": bars[-1]["as_of"] if bars else None,
+    }

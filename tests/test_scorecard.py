@@ -26,7 +26,7 @@ from backend.scorecard import (
 )
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
-APP_URL = "http://localhost:8765"
+APP_URL = "https://stock-scorecard.mooo.com"
 NOW = 1792704000.0  # 2026-10-22T12:00:00Z, a quiet Thursday
 STAMP = datetime.fromtimestamp(NOW, timezone.utc).isoformat(timespec="seconds")
 
@@ -141,7 +141,7 @@ def test_build_item_maps_the_real_report(report, screen_row):
     assert item["next_earnings"] == "2026-11-17"  # New York trading date
     assert item["insider"] == {"buys": 0, "sells": 8}
     assert item["flags"] == []
-    assert item["report_url"] == "http://localhost:8765/#NVDA"
+    assert item["report_url"] == "https://stock-scorecard.mooo.com/#NVDA"
 
 
 def test_build_item_with_only_the_report_leaves_derived_fields_null(report):
@@ -359,7 +359,7 @@ def test_offline_status_and_backoff(tmp_path, monkeypatch):
     assert body["checked_at"] is None
 
     service.run_pending()
-    assert source.calls == ["http://127.0.0.1:8765/api/screen"]
+    assert source.calls == ["https://stock-scorecard.mooo.com/api/screen"]
 
     # Inside the 60s backoff the next poll must not touch the network again.
     clock["now"] += 30
@@ -599,7 +599,7 @@ def test_routes_serve_the_contract_and_start_refreshes(tmp_path, monkeypatch):
 
     body = client.get("/api/scorecard").json()
     assert set(body) == {"status", "checked_at", "progress", "app_url", "summary", "items"}
-    assert body["app_url"] == "http://localhost:8765"
+    assert body["app_url"] == "https://stock-scorecard.mooo.com"
     assert body["progress"] == {"done": 0, "total": 1}
     assert body["items"]["NVDA"]["state"] == "pending"
     assert set(body["items"]["NVDA"]) == {
@@ -639,3 +639,109 @@ def test_the_worker_starts_to_load_the_index_even_with_nothing_queued(
     ran.clear()
     service._start_worker_locked()
     assert not ran.wait(0.2)
+
+
+def test_cached_report_url_is_rewritten_to_configured_app_url(tmp_path, monkeypatch):
+    cache_path = tmp_path / "scorecard_cache.json"
+    old_item = blank_item("NVDA", "http://localhost:8765")
+    old_item["state"] = "ok"
+    old_item["verdict"] = "Fair"
+    old_item["verdict_kind"] = "good"
+    cache_path.write_text(
+        json.dumps({"NVDA": {"fetched_at": STAMP, "item": old_item}}),
+        encoding="utf-8",
+    )
+    settings = Settings(
+        provider="demo",
+        db_path=tmp_path / "t.sqlite3",
+        scorecard_url="https://stock-scorecard.mooo.com",
+    )
+    service = ScorecardService(
+        settings,
+        lambda: [position("NVDA", 1000.0)],
+        cache_path=cache_path,
+        now=lambda: NOW,
+        fetch=FakeSource(),
+    )
+    monkeypatch.setattr(service, "_start_worker_locked", lambda: None)
+    body = service.snapshot()
+    assert body["app_url"] == "https://stock-scorecard.mooo.com"
+    assert body["items"]["NVDA"]["report_url"] == "https://stock-scorecard.mooo.com/#NVDA"
+
+
+def test_make_token_fetcher_logs_in_via_api_login_on_401(monkeypatch):
+    import io
+    import urllib.error
+    import urllib.request
+    from backend.scorecard import make_token_fetcher
+
+    calls: list[tuple[str, str, dict[str, str]]] = []
+    logged_in = {"ok": False}
+
+    class _FakeResp:
+        def __init__(self, data: bytes):
+            self._data = data
+
+        def read(self) -> bytes:
+            return self._data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class _FakeOpener:
+        def open(self, req, timeout=10.0):
+            url = req.full_url
+            method = req.get_method()
+            headers = {k.lower(): v for k, v in req.header_items()}
+            calls.append((method, url, headers))
+            if url.endswith("/api/login"):
+                assert json.loads(req.data.decode("utf-8")) == {"token": "secret-tok"}
+                logged_in["ok"] = True
+                return _FakeResp(b'{"ok":true}')
+            if not logged_in["ok"]:
+                raise urllib.error.HTTPError(
+                    url, 401, "Unauthorized", {}, io.BytesIO(b'{"error":"Authentication required"}')
+                )
+            return _FakeResp(b'{"rows":[]}')
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *a, **k: _FakeOpener())
+    fetcher = make_token_fetcher("https://stock-scorecard.mooo.com", "secret-tok")
+    payload = fetcher("https://stock-scorecard.mooo.com/api/screen", 10.0)
+    assert payload == {"rows": []}
+    assert [c[1] for c in calls] == [
+        "https://stock-scorecard.mooo.com/api/screen",
+        "https://stock-scorecard.mooo.com/api/login",
+        "https://stock-scorecard.mooo.com/api/screen",
+    ]
+    assert calls[0][2]["authorization"] == "Bearer secret-tok"
+
+
+def test_refresh_progress_excludes_stale_queued_items_until_refetched(
+    tmp_path, monkeypatch
+):
+    positions = [
+        position("NVDA", 1000.0),
+        position("SAP.DE", 1000.0, currency="EUR"),
+    ]
+    source = FakeSource()
+    service, _ = make_service(tmp_path, positions, source, monkeypatch)
+    service.snapshot()
+    service.run_pending()
+
+    done_body = service.snapshot()
+    assert done_body["status"] == "ok"
+    assert done_body["progress"] == {"done": 2, "total": 2}
+
+    # Forcing a refresh marks holdings stale & queued until refetched.
+    service.refresh()
+    mid_body = service.snapshot()
+    assert mid_body["status"] == "running"
+    assert mid_body["progress"] == {"done": 0, "total": 2}
+
+    service.run_pending()
+    end_body = service.snapshot()
+    assert end_body["status"] == "ok"
+    assert end_body["progress"] == {"done": 2, "total": 2}

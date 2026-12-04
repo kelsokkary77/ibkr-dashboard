@@ -287,3 +287,194 @@ def test_api_live_is_inert_for_the_demo_provider(client):
     body = client.get("/api/live").json()
     assert body["enabled"] is False
     assert body["live"] is None and body["dashboard"] is None
+
+
+# ------------------------------------------------------------ holding charts
+
+
+def test_holding_chart_returns_demo_ohlcv_position_and_holding_period(client):
+    res = client.get("/api/holdings/BRK%20B/chart")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["symbol"] == "BRK B"
+    assert body["yahoo_ticker"] == "BRK-B"
+    assert len(body["bars"]) > 250
+    assert body["position"]["cost_basis_price"] > 0
+    assert "holding_period" in body
+    assert body["stale"] is False
+    assert body["warning"] == ""
+
+
+def test_holding_chart_returns_404_for_unknown_symbol(client):
+    assert client.get("/api/holdings/NOT_IN_BOOK/chart").status_code == 404
+
+
+def test_holding_chart_gracefully_returns_warning_when_ohlcv_unavailable(tmp_path, monkeypatch):
+    from backend import main
+    from backend.models import AccountSummary, PortfolioSnapshot, Position, Trade
+    from backend.providers import ohlcv as ohlcv_provider
+
+    settings = Settings(provider="flex", db_path=tmp_path / "flex_chart.sqlite3")
+    store = SnapshotStore(settings.db_path)
+    store.save_snapshot(
+        PortfolioSnapshot(
+            provider="flex",
+            summary=AccountSummary(account_id="U1", base_currency="USD", net_liquidation=2000.0),
+            positions=[
+                Position(
+                    symbol="SMH",
+                    exchange="LSEETF",
+                    currency="USD",
+                    quantity=10,
+                    mark_price=90.0,
+                    cost_basis_price=80.0,
+                )
+            ],
+            trades=[
+                Trade(trade_date="2026-04-01", symbol="SMH", side="BUY", quantity=10, price=80.0)
+            ],
+        )
+    )
+    monkeypatch.setattr(main, "settings", settings)
+    monkeypatch.setattr(main, "service", DashboardService(settings, store))
+    monkeypatch.setattr(
+        ohlcv_provider,
+        "fetch_ohlcv",
+        lambda _pos, _days: (_ for _ in ()).throw(ProviderError("Yahoo offline")),
+    )
+
+    res = TestClient(main.app).get("/api/holdings/SMH/chart")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["bars"] == []
+    assert "Yahoo offline" in body["warning"]
+    assert body["holding_period"]["exact"] is True
+    assert body["holding_period"]["held_since"] == "2026-04-01"
+
+
+def test_holding_chart_uses_stale_cache_when_refresh_fails(tmp_path, monkeypatch):
+    from backend import main
+    from backend.models import AccountSummary, PortfolioSnapshot, Position
+    from backend.providers import ohlcv as ohlcv_provider
+
+    settings = Settings(provider="flex", db_path=tmp_path / "stale_chart.sqlite3")
+    store = SnapshotStore(settings.db_path)
+    store.save_snapshot(
+        PortfolioSnapshot(
+            provider="flex",
+            summary=AccountSummary(account_id="U1", base_currency="USD", net_liquidation=1000.0),
+            positions=[
+                Position(
+                    symbol="NVDA",
+                    exchange="NASDAQ",
+                    currency="USD",
+                    quantity=5,
+                    mark_price=150.0,
+                    cost_basis_price=100.0,
+                )
+            ],
+        )
+    )
+    monkeypatch.setattr(main, "settings", settings)
+    monkeypatch.setattr(main, "service", DashboardService(settings, store))
+
+    good_result = ohlcv_provider.OHLCVResult(
+        ticker="NVDA",
+        currency="USD",
+        bars=[{"as_of": "2026-11-28", "open": 148.0, "high": 152.0, "low": 147.0, "close": 150.0, "volume": 1000.0}],
+        splits=[],
+    )
+    monkeypatch.setattr(ohlcv_provider, "fetch_ohlcv", lambda _pos, _days: good_result)
+    tc = TestClient(main.app)
+    first = tc.get("/api/holdings/NVDA/chart").json()
+    assert len(first["bars"]) == 1 and first["stale"] is False
+
+    monkeypatch.setattr(
+        ohlcv_provider,
+        "fetch_ohlcv",
+        lambda _pos, _days: (_ for _ in ()).throw(ProviderError("timeout")),
+    )
+    refreshed = tc.get("/api/holdings/NVDA/chart?refresh=true").json()
+    assert len(refreshed["bars"]) == 1
+    assert refreshed["stale"] is True
+    assert "timeout" in refreshed["warning"]
+
+
+def test_charts_static_modules_are_served_with_cache_busting(client):
+    app_js = client.get("/static/app.js")
+    assert app_js.status_code == 200
+    assert "./charts_tab.js?v=" in app_js.text
+
+    charts_tab = client.get("/static/charts_tab.js")
+    assert charts_tab.status_code == 200
+    assert "./stock_chart.js?v=" in charts_tab.text
+    assert "./charts.js?v=" in charts_tab.text
+
+    stock_chart = client.get("/static/stock_chart.js")
+    assert stock_chart.status_code == 200
+    assert "./charts.js?v=" in stock_chart.text
+
+
+def test_holdings_technicals_returns_sma50_and_sma200_for_demo_positions(client):
+    res = client.get("/api/holdings/technicals")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["total"] > 0
+    assert body["covered"] == body["total"]
+    assert body["warnings"] == []
+    nvda = body["items"]["NVDA"]
+    assert nvda["sma50"] is not None
+    assert nvda["sma200"] is not None
+    assert isinstance(nvda["below_sma50"], bool)
+    assert isinstance(nvda["below_sma200"], bool)
+
+
+def test_holdings_technicals_reuses_sqlite_cache_and_handles_fetch_failure(tmp_path, monkeypatch):
+    from backend import main
+    from backend.models import AccountSummary, PortfolioSnapshot, Position
+    from backend.providers import ohlcv as ohlcv_provider
+
+    settings = Settings(provider="flex", db_path=tmp_path / "tech_cache.sqlite3")
+    store = SnapshotStore(settings.db_path)
+    store.save_snapshot(
+        PortfolioSnapshot(
+            provider="flex",
+            summary=AccountSummary(account_id="U1", base_currency="USD", net_liquidation=5000.0),
+            positions=[
+                Position(symbol="NVDA", exchange="NASDAQ", currency="USD", quantity=10, mark_price=90.0),
+                Position(symbol="FAIL", exchange="NASDAQ", currency="USD", quantity=5, mark_price=50.0),
+            ],
+        )
+    )
+    monkeypatch.setattr(main, "settings", settings)
+    monkeypatch.setattr(main, "service", DashboardService(settings, store))
+
+    calls = 0
+    from datetime import date, timedelta
+    start_d = date(2025, 1, 1)
+    bars_200 = [
+        {"as_of": (start_d + timedelta(days=i)).isoformat(), "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 1000.0}
+        for i in range(200)
+    ]
+
+    def fake_fetch(pos, _days):
+        nonlocal calls
+        calls += 1
+        if pos.symbol == "FAIL":
+            raise ProviderError("no data")
+        return ohlcv_provider.OHLCVResult(ticker="NVDA", currency="USD", bars=bars_200, splits=[])
+
+    monkeypatch.setattr(ohlcv_provider, "fetch_ohlcv", fake_fetch)
+    tc = TestClient(main.app)
+
+    first = tc.get("/api/holdings/technicals").json()
+    assert calls == 2
+    assert first["covered"] == 1 and first["total"] == 2
+    assert first["items"]["NVDA"]["below_sma50"] is True
+    assert first["items"]["NVDA"]["below_sma200"] is True
+    assert first["items"]["FAIL"]["sma50"] is None
+    assert len(first["warnings"]) == 1
+
+    second = tc.get("/api/holdings/technicals").json()
+    assert calls == 2  # served from SQLite cache + negative cache
+    assert second["items"]["NVDA"]["sma200"] == pytest.approx(100.0)

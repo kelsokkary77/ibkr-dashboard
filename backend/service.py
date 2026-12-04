@@ -14,9 +14,10 @@ import httpx
 from . import analytics
 from . import live_prices as live_provider
 from .config import Settings
-from .models import PortfolioSnapshot, Position
+from .models import PortfolioSnapshot, Position, utcnow_iso
 from .providers import ProviderError, get_provider
 from .providers import benchmarks as benchmarks_provider
+from .providers import ohlcv as ohlcv_provider
 from .providers import prices as prices_provider
 from .store import SnapshotStore
 
@@ -28,6 +29,9 @@ PRICE_REFRESH_HOURS = 20
 # One fetch covers every range the drill-down offers (its longest is 2Y), so
 # switching range re-reads SQLite instead of hitting the network again.
 PRICE_HISTORY_DAYS = 800
+
+# ~5Y of daily bars plus a 200-trading-day warm-up buffer for SMA 200.
+OHLCV_HISTORY_DAYS = 1900
 
 # A group can hold dozens of names; fetching them one at a time would make the
 # chart take half a minute to appear. The source is a plain GET, so a small
@@ -121,6 +125,23 @@ class DashboardService:
 
     def dashboard(self, allow_sync: bool = True) -> dict[str, Any]:
         snapshot = self.current_snapshot(allow_sync=allow_sync)
+        return self._decorate(
+            analytics.build_dashboard(snapshot, nav_points=self._nav_points(snapshot)),
+            snapshot,
+        )
+
+    def latest_dashboard(self, allow_sync: bool = True) -> dict[str, Any]:
+        """Return the live-revalued dashboard when warm, else the settled one."""
+        snapshot = self.current_snapshot(allow_sync=allow_sync)
+        with self._live_lock:
+            cached = self._live_cache
+            if (
+                cached is not None
+                and cached.get("enabled")
+                and isinstance(cached.get("dashboard"), dict)
+                and self._live_cache_stamp == snapshot.fetched_at
+            ):
+                return cached["dashboard"]
         return self._decorate(
             analytics.build_dashboard(snapshot, nav_points=self._nav_points(snapshot)),
             snapshot,
@@ -564,6 +585,320 @@ class DashboardService:
             date.today() - timedelta(days=days_needed) + timedelta(days=7)
         ).isoformat()
         return earliest > needed_from
+
+    # -------------------------------------------------------- holding chart
+
+    def _ohlcv_needs_refresh(self, ticker: str) -> bool:
+        last_fetched = self.store.ohlcv_last_fetched(ticker)
+        if not last_fetched or not self._recent(last_fetched, PRICE_REFRESH_HOURS):
+            return True
+        return not self.store.ohlcv_earliest(ticker)
+
+    def holding_chart(
+        self,
+        symbol: str,
+        *,
+        refresh: bool = False,
+        fetch_fn: Callable[[Position, int], ohlcv_provider.OHLCVResult] | None = None,
+    ) -> dict[str, Any]:
+        """OHLCV candles, split-adjusted trade markers, and holding duration."""
+        wanted = str(symbol or "").strip().upper()
+        dash = self.latest_dashboard(allow_sync=True)
+        snapshot = self.current_snapshot(allow_sync=True)
+
+        matches = [
+            p
+            for p in (dash.get("positions") or [])
+            if str(p.get("symbol") or "").strip().upper() == wanted
+        ]
+        if not matches:
+            raise KeyError(wanted)
+
+        first = matches[0]
+        agg_qty = sum(float(m.get("quantity") or 0.0) for m in matches)
+        agg_mv = sum(float(m.get("market_value") or 0.0) for m in matches)
+        agg_cost = sum(float(m.get("cost_basis") or 0.0) for m in matches)
+        agg_pnl = sum(float(m.get("unrealized_pnl") or 0.0) for m in matches)
+        agg_weight = sum(float(m.get("weight_pct") or 0.0) for m in matches)
+        mark_price = float(first.get("mark_price") or 0.0)
+
+        if len(matches) == 1:
+            cost_basis_price = float(first.get("cost_basis_price") or 0.0)
+        else:
+            denom = sum(abs(float(m.get("quantity") or 0.0)) for m in matches)
+            cost_basis_price = (
+                sum(
+                    abs(float(m.get("quantity") or 0.0))
+                    * float(m.get("cost_basis_price") or 0.0)
+                    for m in matches
+                )
+                / denom
+                if denom > 0
+                else float(first.get("cost_basis_price") or 0.0)
+            )
+
+        pnl_pct = (
+            (agg_pnl / abs(agg_cost) * 100.0)
+            if agg_cost
+            else float(first.get("unrealized_pnl_pct") or 0.0)
+        )
+        vs_avg_pct = (
+            round((mark_price / cost_basis_price - 1.0) * 100.0, 4)
+            if cost_basis_price > 0 and mark_price > 0
+            else None
+        )
+
+        pos = Position(
+            symbol=str(first.get("symbol") or wanted),
+            description=str(first.get("description") or ""),
+            asset_class=str(first.get("asset_class") or "STK"),
+            currency=str(first.get("currency") or "USD"),
+            exchange=str(first.get("exchange") or ""),
+            sector=str(first.get("sector") or "Unclassified"),
+            security_type=str(first.get("security_type") or "Unclassified"),
+            country=str(first.get("country") or ""),
+            conid=str(first.get("conid") or ""),
+            quantity=agg_qty,
+            multiplier=float(first.get("multiplier") or 1.0),
+            mark_price=mark_price,
+            cost_basis_price=cost_basis_price,
+            market_value=agg_mv,
+            cost_basis=agg_cost,
+            unrealized_pnl=agg_pnl,
+            fx_rate_to_base=float(first.get("fx_rate_to_base") or 1.0),
+        )
+
+        bars: list[dict] = []
+        splits: list[dict] = []
+        yahoo_ticker = ""
+        fetched_at = ""
+        stale = False
+        warning = ""
+
+        if snapshot.provider == "demo" and fetch_fn is None:
+            res = ohlcv_provider.demo_ohlcv(pos, days=OHLCV_HISTORY_DAYS)
+            bars = res.bars
+            splits = res.splits
+            yahoo_ticker = res.ticker
+            fetched_at = utcnow_iso()
+        else:
+            mapping = self.store.ohlcv_symbol(pos.symbol)
+            cached_ticker = (mapping or {}).get("ticker") or ""
+            if (
+                not refresh
+                and cached_ticker
+                and not self._ohlcv_needs_refresh(cached_ticker)
+            ):
+                bars = self.store.ohlcv_series(cached_ticker)
+                splits = self.store.ohlcv_splits(cached_ticker)
+                yahoo_ticker = cached_ticker
+                fetched_at = (
+                    self.store.ohlcv_last_fetched(cached_ticker)
+                    or str((mapping or {}).get("fetched_at") or "")
+                )
+            elif (
+                not refresh
+                and mapping
+                and not mapping["ok"]
+                and self._recent(mapping.get("fetched_at"), PRICE_REFRESH_HOURS)
+            ):
+                warning = mapping.get("message") or f"No OHLCV data for {pos.symbol}."
+            else:
+                fetch = fetch_fn or ohlcv_provider.fetch_ohlcv
+                try:
+                    res = fetch(pos, OHLCV_HISTORY_DAYS)
+                    self.store.save_ohlcv_series(
+                        res.ticker, res.bars, currency=res.currency
+                    )
+                    self.store.save_ohlcv_splits(res.ticker, res.splits)
+                    self.store.save_ohlcv_symbol(
+                        pos.symbol, res.ticker, currency=res.currency, ok=True
+                    )
+                    bars = res.bars
+                    splits = res.splits
+                    yahoo_ticker = res.ticker
+                    fetched_at = (
+                        self.store.ohlcv_last_fetched(res.ticker) or utcnow_iso()
+                    )
+                except ProviderError as exc:
+                    warning = str(exc)
+                    if cached_ticker:
+                        stale_bars = self.store.ohlcv_series(cached_ticker)
+                        if stale_bars:
+                            bars = stale_bars
+                            splits = self.store.ohlcv_splits(cached_ticker)
+                            yahoo_ticker = cached_ticker
+                            stale = True
+                            fetched_at = (
+                                self.store.ohlcv_last_fetched(cached_ticker) or ""
+                            )
+                    if not stale:
+                        self.store.save_ohlcv_symbol(
+                            pos.symbol,
+                            cached_ticker,
+                            currency=pos.currency,
+                            ok=False,
+                            message=warning,
+                        )
+
+        trade_summary = analytics.holding_trade_summary(
+            pos.symbol, agg_qty, snapshot.trades, splits=splits
+        )
+
+        return {
+            "symbol": pos.symbol,
+            "description": pos.description,
+            "exchange": pos.exchange,
+            "currency": pos.currency,
+            "yahoo_ticker": yahoo_ticker,
+            "position": {
+                "quantity": round(agg_qty, 4),
+                "mark_price": round(mark_price, 4),
+                "cost_basis_price": round(cost_basis_price, 4),
+                "vs_avg_pct": vs_avg_pct,
+                "market_value": round(agg_mv, 2),
+                "cost_basis": round(agg_cost, 2),
+                "unrealized_pnl": round(agg_pnl, 2),
+                "unrealized_pnl_pct": round(pnl_pct, 4),
+                "weight_pct": round(agg_weight, 4),
+                "sector": pos.sector,
+                "base_currency": str(dash.get("base_currency") or "USD"),
+                "fx_rate_to_base": pos.fx_rate_to_base,
+            },
+            "holding_period": trade_summary["holding_period"],
+            "bars": bars,
+            "splits": splits,
+            "markers": trade_summary["markers"],
+            "trades": trade_summary["trades"],
+            "fetched_at": fetched_at,
+            "stale": stale,
+            "warning": warning,
+        }
+
+    def holdings_technicals(
+        self,
+        *,
+        refresh: bool = False,
+        fetch_fn: Callable[[Position, int], ohlcv_provider.OHLCVResult] | None = None,
+    ) -> dict[str, Any]:
+        """50/200-day moving average status across all open portfolio holdings."""
+        dash = self.latest_dashboard(allow_sync=True)
+        snapshot = self.current_snapshot(allow_sync=True)
+
+        unique_positions: list[Position] = []
+        seen: set[str] = set()
+        for row in dash.get("positions") or []:
+            sym = str(row.get("symbol") or "").strip()
+            key = sym.upper()
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            unique_positions.append(
+                Position(
+                    symbol=sym,
+                    description=str(row.get("description") or ""),
+                    asset_class=str(row.get("asset_class") or "STK"),
+                    currency=str(row.get("currency") or "USD"),
+                    exchange=str(row.get("exchange") or ""),
+                    quantity=float(row.get("quantity") or 0.0),
+                    mark_price=float(row.get("mark_price") or 0.0),
+                    cost_basis_price=float(row.get("cost_basis_price") or 0.0),
+                )
+            )
+
+        bars_by_symbol: dict[str, list[dict]] = {}
+        warnings: list[str] = []
+
+        if snapshot.provider == "demo" and fetch_fn is None:
+            for pos in unique_positions:
+                bars_by_symbol[pos.symbol] = ohlcv_provider.demo_ohlcv(
+                    pos, days=OHLCV_HISTORY_DAYS
+                ).bars
+        else:
+            plans: list[tuple[Position, str]] = []
+            for pos in unique_positions:
+                mapping = self.store.ohlcv_symbol(pos.symbol)
+                cached_ticker = (mapping or {}).get("ticker") or ""
+                if (
+                    not refresh
+                    and cached_ticker
+                    and not self._ohlcv_needs_refresh(cached_ticker)
+                ):
+                    bars_by_symbol[pos.symbol] = self.store.ohlcv_series(cached_ticker)
+                elif (
+                    not refresh
+                    and mapping
+                    and not mapping["ok"]
+                    and self._recent(mapping.get("fetched_at"), PRICE_REFRESH_HOURS)
+                ):
+                    msg = mapping.get("message") or f"No OHLCV data for {pos.symbol}."
+                    warnings.append(f"{pos.symbol}: {msg}")
+                    bars_by_symbol[pos.symbol] = []
+                else:
+                    plans.append((pos, cached_ticker))
+
+            if plans:
+                fetch = fetch_fn or ohlcv_provider.fetch_ohlcv
+
+                def _worker(
+                    item: tuple[Position, str],
+                ) -> tuple[Position, str, ohlcv_provider.OHLCVResult | None, str]:
+                    pos, cached_ticker = item
+                    try:
+                        return pos, cached_ticker, fetch(pos, OHLCV_HISTORY_DAYS), ""
+                    except ProviderError as exc:
+                        return pos, cached_ticker, None, str(exc)
+
+                with ThreadPoolExecutor(
+                    max_workers=max(1, min(PRICE_FETCH_WORKERS, len(plans)))
+                ) as pool:
+                    fetched = list(pool.map(_worker, plans))
+
+                for pos, cached_ticker, res, err in fetched:
+                    if res is not None:
+                        self.store.save_ohlcv_series(
+                            res.ticker, res.bars, currency=res.currency
+                        )
+                        self.store.save_ohlcv_splits(res.ticker, res.splits)
+                        self.store.save_ohlcv_symbol(
+                            pos.symbol, res.ticker, currency=res.currency, ok=True
+                        )
+                        bars_by_symbol[pos.symbol] = res.bars
+                    else:
+                        stale_bars = (
+                            self.store.ohlcv_series(cached_ticker)
+                            if cached_ticker
+                            else []
+                        )
+                        if stale_bars:
+                            bars_by_symbol[pos.symbol] = stale_bars
+                        else:
+                            self.store.save_ohlcv_symbol(
+                                pos.symbol,
+                                cached_ticker,
+                                currency=pos.currency,
+                                ok=False,
+                                message=err,
+                            )
+                            bars_by_symbol[pos.symbol] = []
+                        warnings.append(f"{pos.symbol}: {err}")
+
+        items: dict[str, dict[str, Any]] = {}
+        covered = 0
+        for pos in unique_positions:
+            bars = bars_by_symbol.get(pos.symbol) or []
+            if bars:
+                covered += 1
+            items[pos.symbol] = analytics.compute_ma_status(
+                bars, current_price=pos.mark_price
+            )
+
+        return {
+            "items": items,
+            "covered": covered,
+            "total": len(unique_positions),
+            "warnings": warnings,
+        }
 
     @staticmethod
     def _recent(iso_timestamp: str | None, hours: float) -> bool:

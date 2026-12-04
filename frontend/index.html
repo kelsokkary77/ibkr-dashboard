@@ -21,9 +21,16 @@
     <button id="sync" class="primary">Sync now</button>
   </header>
 
+  <nav class="tabs" role="tablist" aria-label="Dashboard sections">
+    <button id="tab-portfolio" role="tab" aria-selected="true" aria-controls="panel-portfolio" data-tab="portfolio">Portfolio</button>
+    <button id="tab-charts" role="tab" aria-selected="false" aria-controls="panel-charts" data-tab="charts">Charts</button>
+    <button id="tab-zakat" role="tab" aria-selected="false" aria-controls="panel-zakat" data-tab="zakat">Zakat</button>
+  </nav>
+
   <div class="banner error" id="error" hidden></div>
   <div class="banner warn" id="warnings" hidden></div>
 
+  <div id="panel-portfolio" role="tabpanel" aria-labelledby="tab-portfolio">
   <!-- Hero: exactly one hero figure in the view. -->
   <section class="card">
     <div class="hero">
@@ -168,7 +175,7 @@
       <h2>Scorecard review</h2>
       <p class="sub" id="scorecard-sub"></p>
       <span class="spacer"></span>
-      <button id="scorecard-refresh" data-label="Re-check now" title="Ask the Stock Scorecard app to re-check these holdings">Re-check now</button>
+      <button id="scorecard-refresh" data-scorecard-refresh data-label="Re-check now" title="Ask the Stock Scorecard app to re-check these holdings">Re-check now</button>
     </header>
     <div id="scorecard-body"></div>
   </section>
@@ -188,13 +195,228 @@
     </section>
   </div>
 
+  </div><!-- /#panel-portfolio -->
+
+  <div id="panel-charts" role="tabpanel" aria-labelledby="tab-charts" hidden>
+    <div class="charts-layout">
+      <aside class="card charts-sidebar" aria-label="Portfolio holdings">
+        <div class="charts-sidebar-head">
+          <input type="search" id="charts-search" class="charts-search" placeholder="Search ticker or name…" aria-label="Filter holdings">
+          <select id="charts-sort" class="charts-sort" aria-label="Sort holdings">
+            <option value="weight_pct">Sort: Weight</option>
+            <option value="unrealized_pnl_pct">Sort: Return %</option>
+            <option value="unrealized_pnl">Sort: Unrealized P&amp;L</option>
+            <option value="market_value">Sort: Market value</option>
+            <option value="symbol">Sort: Symbol</option>
+            <option value="below_sma50">Filter: Below 50 MA</option>
+            <option value="below_sma200">Filter: Below 200 MA</option>
+            <option value="below_both_ma">Filter: Below 50 &amp; 200 MA</option>
+          </select>
+        </div>
+        <select id="charts-mobile-select" class="charts-mobile-select" aria-label="Select holding"></select>
+        <div class="charts-filter-note" id="charts-filter-note" hidden></div>
+        <div class="charts-holding-list" id="charts-holding-list" tabindex="0" aria-label="Holdings list"></div>
+      </aside>
+
+      <div class="charts-main">
+        <section class="card" id="charts-workspace-card">
+          <header class="charts-head">
+            <div class="charts-title-wrap">
+              <h2 id="charts-title">Select a holding</h2>
+              <p class="sub" id="charts-sub"></p>
+            </div>
+            <div class="charts-head-actions">
+              <span id="charts-scorecard-slot"></span>
+              <button type="button" id="charts-refresh" title="Re-fetch daily OHLCV history">Refresh</button>
+            </div>
+          </header>
+
+          <div class="charts-kpis" id="charts-kpis"></div>
+
+          <div class="charts-toolbar">
+            <div class="filters" role="group" aria-label="Chart timeframe">
+              <button type="button" data-chart-range="1M" aria-pressed="false">1M</button>
+              <button type="button" data-chart-range="3M" aria-pressed="false">3M</button>
+              <button type="button" data-chart-range="6M" aria-pressed="true">6M</button>
+              <button type="button" data-chart-range="YTD" aria-pressed="false">YTD</button>
+              <button type="button" data-chart-range="1Y" aria-pressed="false">1Y</button>
+              <button type="button" data-chart-range="2Y" aria-pressed="false">2Y</button>
+              <button type="button" data-chart-range="5Y" aria-pressed="false">5Y</button>
+            </div>
+
+            <div class="filters" role="group" aria-label="Chart type">
+              <button type="button" data-chart-mode="candles" aria-pressed="true">Candles</button>
+              <button type="button" data-chart-mode="line" aria-pressed="false">Line</button>
+            </div>
+
+            <div class="filters" role="group" aria-label="Technical indicators">
+              <button type="button" data-chart-ind="volume" aria-pressed="true">Volume</button>
+              <button type="button" data-chart-ind="sma50" aria-pressed="true">SMA 50</button>
+              <button type="button" data-chart-ind="sma200" aria-pressed="true">SMA 200</button>
+              <button type="button" data-chart-ind="rsi" aria-pressed="false">RSI 14</button>
+            </div>
+
+            <button type="button" id="charts-reset-zoom" hidden>Reset zoom</button>
+            <span class="spacer"></span>
+            <span class="sub" id="charts-interval-sub"></span>
+          </div>
+
+          <div class="charts-readout" id="charts-readout"></div>
+          <div class="banner warn" id="charts-warning" hidden></div>
+          <div class="charts-canvas-host" id="charts-canvas-host"></div>
+
+          <div class="legend charts-legend">
+            <span class="item"><span class="swatch" style="background:var(--series-2)"></span>Avg buy price</span>
+            <span class="item"><span class="swatch" style="background:var(--series-4)"></span>SMA 50</span>
+            <span class="item"><span class="swatch" style="background:var(--series-7)"></span>SMA 200</span>
+            <span class="item"><span class="up">▲</span> Buy fill</span>
+            <span class="item"><span class="down">▼</span> Sell fill</span>
+          </div>
+        </section>
+
+        <section class="card" id="charts-trades-card">
+          <header>
+            <h2>Synced trades for this holding</h2>
+            <p class="sub" id="charts-trades-sub"></p>
+          </header>
+          <div class="table-scroll" id="charts-trades-table"></div>
+        </section>
+      </div>
+    </div>
+  </div><!-- /#panel-charts -->
+
+  <div id="panel-zakat" role="tabpanel" aria-labelledby="tab-zakat" hidden>
+    <section class="card" id="zakat-controls-card">
+      <header>
+        <h2>Calculation methodology</h2>
+        <p class="sub" id="zakat-method-desc">Loading methodology…</p>
+        <span class="spacer"></span>
+        <button id="zakat-refresh" title="Re-fetch balance sheets and Gold/Silver Nisab prices">Refresh balance sheets</button>
+      </header>
+      <div class="zakat-controls">
+        <div class="zakat-control-group">
+          <span class="zakat-control-label">Method</span>
+          <div class="filters" role="group" aria-label="Zakat calculation method" id="zakat-method-group">
+            <button type="button" data-zakat-method="aaoifi_net" aria-pressed="true">AAOIFI Net</button>
+            <button type="button" data-zakat-method="cri_gross" aria-pressed="false">CRI Gross</button>
+            <button type="button" data-zakat-method="proxy" aria-pressed="false">Proxy %</button>
+            <button type="button" data-zakat-method="market_value" aria-pressed="false">Market Value</button>
+          </div>
+        </div>
+
+        <div class="zakat-control-group" id="zakat-proxy-group">
+          <span class="zakat-control-label">Proxy ratio</span>
+          <div class="zakat-proxy-row">
+            <div class="filters" role="group" aria-label="Proxy ratio presets">
+              <button type="button" data-zakat-proxy="25" aria-pressed="false">25%</button>
+              <button type="button" data-zakat-proxy="30" aria-pressed="true">30%</button>
+            </div>
+            <label class="zakat-inline-input">
+              <input type="number" id="zakat-proxy-input" min="0" max="100" step="0.5" value="30" aria-label="Custom proxy percentage">
+              <span>%</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="zakat-control-group">
+          <span class="zakat-control-label">Year rate</span>
+          <div class="filters" role="group" aria-label="Zakat calendar rate">
+            <button type="button" data-zakat-calendar="lunar" aria-pressed="true">Lunar 2.5%</button>
+            <button type="button" data-zakat-calendar="solar" aria-pressed="false">Solar 2.5775%</button>
+          </div>
+        </div>
+
+        <div class="zakat-control-group">
+          <span class="zakat-control-label">Nisab</span>
+          <div class="filters" role="group" aria-label="Nisab standard">
+            <button type="button" data-zakat-nisab="gold" aria-pressed="true">Gold 85g</button>
+            <button type="button" data-zakat-nisab="silver" aria-pressed="false">Silver 595g</button>
+          </div>
+        </div>
+
+        <div class="zakat-control-group">
+          <span class="zakat-control-label">Brokerage cash</span>
+          <label class="zakat-toggle">
+            <input type="checkbox" id="zakat-include-cash" checked>
+            <span>Include IBKR cash</span>
+          </label>
+        </div>
+      </div>
+    </section>
+
+    <section class="card" id="zakat-hero-card">
+      <div class="hero">
+        <div>
+          <span class="label">Total Zakat payable</span>
+          <span class="value" id="zakat-hero-total">--</span>
+          <span class="asof" id="zakat-hero-rate"></span>
+          <span class="chip zakat-nisab-chip" id="zakat-nisab-chip" hidden><span class="dot"></span><span class="txt"></span></span>
+        </div>
+        <span class="delta" id="zakat-hero-note"></span>
+      </div>
+      <div class="scorecard-progress" id="zakat-progress" hidden>
+        <span id="zakat-progress-text">Fetching corporate balance sheets…</span>
+        <span class="track"><span class="fill" id="zakat-progress-fill" style="width:0%"></span></span>
+      </div>
+      <div class="tiles" id="zakat-tiles"></div>
+      <div class="zakat-comparison" id="zakat-comparison"></div>
+    </section>
+
+    <div class="banner warn" id="zakat-sharia-banner" hidden></div>
+
+    <section class="card" id="zakat-positions-card">
+      <header>
+        <h2>Zakat by holding</h2>
+        <p class="sub" id="zakat-positions-sub"></p>
+        <span class="spacer"></span>
+        <input type="search" id="zakat-search" class="zakat-search" placeholder="Filter ticker or name…" aria-label="Filter holdings">
+        <button id="zakat-export-csv" type="button">Export CSV</button>
+      </header>
+      <div class="table-scroll" id="zakat-positions-table"></div>
+    </section>
+
+    <section class="card" id="zakat-cash-card">
+      <header>
+        <h2>IBKR cash balances</h2>
+        <p class="sub" id="zakat-cash-sub"></p>
+      </header>
+      <div class="table-scroll" id="zakat-cash-table"></div>
+    </section>
+
+    <section class="card" id="zakat-guide-card">
+      <details>
+        <summary class="zakat-guide-summary">Scholarly methodology reference &amp; assumptions</summary>
+        <div class="zakat-guide-body">
+          <p><strong>1. AAOIFI Shari'ah Standard No. 35 (Net Zakatable Assets):</strong> Long-term equity investors are treated as fractional owners of the company's circulating assets rather than traders of the share price. Zakatable base per share = <code>max(0, Cash &amp; ST Investments + Receivables + Inventory − Current Liabilities) / Shares Outstanding</code>. Companies with negative net liquid assets floor at <code>$0</code> individually and never offset other holdings. ADRs automatically use the market-cap ratio to prevent depository share-count distortion.</p>
+          <p><strong>2. CRI Gross (Joe Bradford / Zoya style):</strong> Sums <code>Cash &amp; ST Investments + Receivables + Inventory</code> without subtracting current liabilities, avoiding zeroed-out liabilities on highly cash-generative companies with negative working capital.</p>
+          <p><strong>3. Scholarly Proxy Ratio (25% / 30% Rule):</strong> Empirical index approximation accepted by contemporary scholars for equity ETFs and long-term stocks when line-by-line balance sheets are unavailable or impractical (30% default).</p>
+          <p><strong>4. Full Market Value (Urud al-Tijarah):</strong> <code>100%</code> of market value is zakatable for active/short-term trades and physical Gold/Precious-Metal ETFs (e.g., <code>GLD</code>, <code>IGLN</code>, <code>SLV</code>).</p>
+          <p><strong>5. Hawl &amp; Dividend Purification:</strong> Holdings purchased within the last year are flagged as Hawl hints from synced IBKR trades (you may mark any holding <em>Exempt</em> if following per-lot Hawl). Dividend purification for mixed-compliance holdings is separate from Zakat.</p>
+        </div>
+      </details>
+    </section>
+  </div><!-- /#panel-zakat -->
+
   <footer class="foot" id="foot"></footer>
+</div>
+
+<div class="overlay" id="zakat-modal-overlay" hidden>
+  <div class="overlay-panel" role="dialog" aria-modal="true" aria-labelledby="zakat-modal-title">
+    <header>
+      <h3 id="zakat-modal-title"></h3>
+      <button class="close" id="zakat-modal-close" aria-label="Close">&times;</button>
+    </header>
+    <p class="sub" id="zakat-modal-sub"></p>
+    <div id="zakat-modal-body"></div>
+  </div>
 </div>
 
 <div class="overlay" id="drilldown-overlay" hidden>
   <div class="overlay-panel" role="dialog" aria-modal="true" aria-labelledby="drilldown-title">
     <header>
       <h3 id="drilldown-title"></h3>
+      <span class="spacer"></span>
+      <button type="button" id="drilldown-open-chart" class="drilldown-chart-btn" hidden>View chart →</button>
       <button class="close" id="drilldown-close" aria-label="Close">&times;</button>
     </header>
     <p class="sub" id="drilldown-sub"></p>

@@ -1,7 +1,7 @@
 """Read-only scorecard data layer.
 
-The "scorecard" is a second local app (``stock-scorecard/server.py``, a stdlib
-HTTP server that listens on 127.0.0.1:8765 by default) which rates US-listed
+The "scorecard" is the Stock Scorecard app (hosted at
+``https://stock-scorecard.mooo.com`` by default) which rates US-listed
 stocks. This module pulls one verdict per dashboard holding out of it, caches
 the result on disk, and reduces it to the small stable document the dashboard
 frontend renders. Nothing here ever writes to the scorecard app.
@@ -89,8 +89,10 @@ dead scorecard app only slows the background worker down.
 
 from __future__ import annotations
 
+import http.cookiejar
 import json
 import os
+import ssl
 import threading
 import time
 import urllib.error
@@ -146,28 +148,8 @@ class FetchFailed(ScorecardError):
 # --------------------------------------------------------------------- http
 
 
-def http_get_json(url: str, timeout: float) -> dict[str, Any]:
-    """GET ``url`` and decode a JSON object, raising the errors above."""
-    request = urllib.request.Request(
-        url, headers={"User-Agent": _USER_AGENT, "Accept": "application/json"}
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            body = response.read()
-    except urllib.error.HTTPError as exc:
-        status = int(getattr(exc, "code", 0) or 0)
-        if status == 404:
-            raise Unsupported(_http_error_detail(exc) or "no data for this ticker")
-        if status == 503:
-            raise SourceBusy(_http_error_detail(exc) or "the scorecard app is busy")
-        raise FetchFailed(
-            _http_error_detail(exc) or f"the scorecard app answered HTTP {status}",
-            status=status,
-        )
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        reason = getattr(exc, "reason", None) or exc
-        raise Offline(str(reason) or "the scorecard app is unreachable")
-
+def _read_json_response(response: Any) -> dict[str, Any]:
+    body = response.read()
     try:
         payload = json.loads(body.decode("utf-8"))
     except (ValueError, UnicodeDecodeError) as exc:
@@ -175,6 +157,111 @@ def http_get_json(url: str, timeout: float) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise FetchFailed("the scorecard app answered with an unexpected payload")
     return payload
+
+
+def _handle_http_error(exc: urllib.error.HTTPError) -> None:
+    status = int(getattr(exc, "code", 0) or 0)
+    if status == 401:
+        raise FetchFailed(
+            _http_error_detail(exc)
+            or "authentication required (set SCORECARD_TOKEN in .env)",
+            status=401,
+        )
+    if status == 404:
+        raise Unsupported(_http_error_detail(exc) or "no data for this ticker")
+    if status == 503:
+        raise SourceBusy(_http_error_detail(exc) or "the scorecard app is busy")
+    raise FetchFailed(
+        _http_error_detail(exc) or f"the scorecard app answered HTTP {status}",
+        status=status,
+    )
+
+
+def _ssl_context() -> ssl.SSLContext:
+    """Use certifi's CA bundle when available (needed on macOS Python.org builds)."""
+    try:
+        import certifi
+
+        return ssl.create_default_context(cafile=certifi.where())
+    except ImportError:  # pragma: no cover
+        return ssl.create_default_context()
+
+
+def http_get_json(url: str, timeout: float) -> dict[str, Any]:
+    """GET ``url`` and decode a JSON object, raising the errors above."""
+    request = urllib.request.Request(
+        url, headers={"User-Agent": _USER_AGENT, "Accept": "application/json"}
+    )
+    try:
+        with urllib.request.urlopen(
+            request, timeout=timeout, context=_ssl_context()
+        ) as response:
+            return _read_json_response(response)
+    except urllib.error.HTTPError as exc:
+        _handle_http_error(exc)
+        raise  # pragma: no cover - _handle_http_error always raises
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        reason = getattr(exc, "reason", None) or exc
+        raise Offline(str(reason) or "the scorecard app is unreachable")
+
+
+def make_token_fetcher(
+    endpoint: str, token: str
+) -> Callable[[str, float], dict[str, Any]]:
+    """Return a fetcher that authenticates with Bearer + ``/api/login`` cookie."""
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPSHandler(context=_ssl_context()),
+        urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
+    )
+    auth_lock = threading.Lock()
+    login_url = f"{endpoint.rstrip('/')}/api/login"
+
+    def _login(timeout: float) -> None:
+        body = json.dumps({"token": token}).encode("utf-8")
+        req = urllib.request.Request(
+            login_url,
+            data=body,
+            method="POST",
+            headers={
+                "User-Agent": _USER_AGENT,
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+            },
+        )
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                resp.read()
+        except urllib.error.HTTPError as exc:
+            _handle_http_error(exc)
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            reason = getattr(exc, "reason", None) or exc
+            raise Offline(str(reason) or "the scorecard app is unreachable")
+
+    def _get(url: str, timeout: float) -> dict[str, Any]:
+        for attempt in range(2):
+            req = urllib.request.Request(
+                url,
+                headers={
+                    "User-Agent": _USER_AGENT,
+                    "Accept": "application/json",
+                    "Authorization": f"Bearer {token}",
+                },
+            )
+            try:
+                with opener.open(req, timeout=timeout) as response:
+                    return _read_json_response(response)
+            except urllib.error.HTTPError as exc:
+                if int(getattr(exc, "code", 0) or 0) == 401 and attempt == 0:
+                    with auth_lock:
+                        _login(timeout)
+                    continue
+                _handle_http_error(exc)
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                reason = getattr(exc, "reason", None) or exc
+                raise Offline(str(reason) or "the scorecard app is unreachable")
+        raise FetchFailed("authentication failed", status=401)  # pragma: no cover
+
+    return _get
 
 
 def _http_error_detail(exc: urllib.error.HTTPError) -> str:
@@ -546,7 +633,11 @@ class ScorecardService:
         self._ttl = timedelta(hours=max(0.0, float(settings.scorecard_ttl_hours)))
         self._now = now
         self._sleep = sleep
-        self._fetch = fetch
+        token = str(getattr(settings, "scorecard_token", "") or "").strip()
+        if fetch is http_get_json and token:
+            self._fetch = make_token_fetcher(self._endpoint, token)
+        else:
+            self._fetch = fetch
 
         self._lock = threading.RLock()
         self._cache: dict[str, dict[str, Any]] = load_cache(self.cache_path)
@@ -597,6 +688,7 @@ class ScorecardService:
                     continue
                 item = dict(entry["item"])
                 item["ticker"] = ticker
+                item["report_url"] = f"{self.app_url}/#{ticker}"
                 item["stale"] = ticker in self._forced or self._is_stale(entry, now)
                 items[ticker] = item
                 if self._is_due(ticker, entry, item, now):
@@ -605,6 +697,7 @@ class ScorecardService:
             self._enqueue_locked(due)
             self._start_worker_locked()
             status = self._status_locked(items)
+            queued_snapshot = set(self._queued)
 
         total_value = round(sum(totals.values()), 2)
         covered_value = self._sum_values(totals, items, lambda item: _is(item, "ok"))
@@ -669,7 +762,15 @@ class ScorecardService:
             "us_situs_threshold": US_SITUS_THRESHOLD,
         }
 
-        done = sum(1 for item in items.values() if item.get("state") != "pending")
+        done = sum(
+            1
+            for ticker, item in items.items()
+            if item.get("state") != "pending"
+            and not (
+                status == "running"
+                and (item.get("stale") or ticker in queued_snapshot)
+            )
+        )
         return {
             "status": status,
             "checked_at": self._checked_at,

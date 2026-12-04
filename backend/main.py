@@ -8,7 +8,7 @@ import hmac
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Body, FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -19,6 +19,7 @@ from .providers import ProviderError, describe_providers
 from .providers.flex import describe_setup as flex_setup
 from .scorecard import ScorecardService
 from .service import DashboardService
+from .zakat_service import ZakatService
 
 FRONTEND_DIR = REPO_ROOT / "frontend"
 
@@ -29,6 +30,12 @@ service = DashboardService(settings)
 # slow or missing scorecard app never slows a dashboard request down.
 scorecard = ScorecardService(
     settings, positions=lambda: service.dashboard()["positions"]
+)
+zakat_service = ZakatService(
+    settings,
+    service.store,
+    service,
+    scorecard_items=lambda: scorecard.snapshot().get("items", {}),
 )
 
 app = FastAPI(
@@ -185,6 +192,37 @@ def trades(limit: int = Query(default=200, ge=1, le=5000)) -> Any:
         return _fail(exc)
 
 
+@app.get("/api/holdings/technicals", tags=["data"])
+def holdings_technicals(
+    refresh: bool = Query(
+        default=False,
+        description="Bypass SQLite cache and re-fetch OHLCV history.",
+    ),
+) -> Any:
+    try:
+        return service.holdings_technicals(refresh=refresh)
+    except ProviderError as exc:
+        return _fail(exc)
+
+
+@app.get("/api/holdings/{symbol}/chart", tags=["data"])
+def holding_chart(
+    symbol: str,
+    refresh: bool = Query(
+        default=False,
+        description="Bypass SQLite cache and re-fetch OHLCV history.",
+    ),
+) -> Any:
+    try:
+        return service.holding_chart(symbol, refresh=refresh)
+    except KeyError as exc:
+        raise HTTPException(
+            status_code=404, detail=f"Holding {symbol!r} not found."
+        ) from exc
+    except ProviderError as exc:
+        return _fail(exc)
+
+
 @app.get("/api/benchmarks", tags=["data"])
 def benchmarks(
     symbols: str = Query(
@@ -239,6 +277,58 @@ def scorecard_refresh() -> Any:
         return JSONResponse(status_code=502, content={"error": str(exc)})
 
 
+@app.get("/api/zakat", tags=["zakat"])
+def zakat_report(
+    method: str | None = Query(
+        default=None,
+        description="Optional methodology override for previewing (aaoifi_net, cri_gross, proxy, market_value).",
+    )
+) -> Any:
+    """Per-holding and portfolio Zakat calculation using cached balance sheets."""
+    try:
+        return zakat_service.report(method_override=method)
+    except ProviderError as exc:
+        return _fail(exc)
+
+
+@app.post("/api/zakat/refresh", tags=["zakat"])
+def zakat_refresh() -> Any:
+    """Mark cached balance sheets and Nisab prices stale and re-fetch in background."""
+    try:
+        return zakat_service.refresh()
+    except ProviderError as exc:
+        return _fail(exc)
+
+
+@app.put("/api/zakat/settings", tags=["zakat"])
+def zakat_update_settings(payload: dict[str, Any] = Body(...)) -> Any:
+    """Persist global Zakat calculation settings and return the updated report."""
+    try:
+        return zakat_service.update_settings(payload)
+    except ProviderError as exc:
+        return _fail(exc)
+
+
+@app.put("/api/zakat/overrides/{symbol}", tags=["zakat"])
+def zakat_upsert_override(symbol: str, payload: dict[str, Any] = Body(...)) -> Any:
+    """Persist per-holding intent or custom zakatable ratio override."""
+    try:
+        return zakat_service.upsert_override(symbol, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except ProviderError as exc:
+        return _fail(exc)
+
+
+@app.delete("/api/zakat/overrides/{symbol}", tags=["zakat"])
+def zakat_delete_override(symbol: str) -> Any:
+    """Reset a holding back to automatic Zakat classification."""
+    try:
+        return zakat_service.delete_override(symbol)
+    except ProviderError as exc:
+        return _fail(exc)
+
+
 # ------------------------------------------------------------------- frontend
 
 # The page and its modules are edited on disk between runs, so a browser must
@@ -276,16 +366,59 @@ def asset_version() -> dict[str, str]:
 
 @app.get("/static/app.js", include_in_schema=False)
 def app_module() -> Response:
-    """app.js's import of ./charts.js carries no query string of its own.
+    """app.js's imports of ./charts.js and ./zakat.js carry no query string.
 
-    That made the two files cache independently: the page could pick up a new
-    app.js while the browser kept serving a months-old charts.js from its
-    store, which is why freshly shipped chart changes never appeared. Re-stamp
-    the import on the way out so the pair always loads together.
+    That made the files cache independently: the page could pick up a new
+    app.js while the browser kept serving a months-old charts.js or zakat.js
+    from its store, which is why freshly shipped changes never appeared.
+    Re-stamp the imports on the way out so the modules always load together.
     """
     source = FRONTEND_DIR / "app.js"
     if not source.is_file():
         raise HTTPException(status_code=404, detail="frontend/app.js is missing")
+    version = _asset_version()
+    text = (
+        source.read_text(encoding="utf-8")
+        .replace('"./charts.js"', f'"./charts.js?v={version}"')
+        .replace('"./zakat.js"', f'"./zakat.js?v={version}"')
+        .replace('"./charts_tab.js"', f'"./charts_tab.js?v={version}"')
+    )
+    return Response(text, media_type="text/javascript", headers=NO_CACHE)
+
+
+@app.get("/static/zakat.js", include_in_schema=False)
+def zakat_module() -> Response:
+    """Keep zakat.js's ./charts.js import aligned with the current asset stamp."""
+    source = FRONTEND_DIR / "zakat.js"
+    if not source.is_file():
+        raise HTTPException(status_code=404, detail="frontend/zakat.js is missing")
+    text = source.read_text(encoding="utf-8").replace(
+        '"./charts.js"', f'"./charts.js?v={_asset_version()}"'
+    )
+    return Response(text, media_type="text/javascript", headers=NO_CACHE)
+
+
+@app.get("/static/charts_tab.js", include_in_schema=False)
+def charts_tab_module() -> Response:
+    """Keep charts_tab.js imports aligned with the current asset stamp."""
+    source = FRONTEND_DIR / "charts_tab.js"
+    if not source.is_file():
+        raise HTTPException(status_code=404, detail="frontend/charts_tab.js is missing")
+    version = _asset_version()
+    text = (
+        source.read_text(encoding="utf-8")
+        .replace('"./charts.js"', f'"./charts.js?v={version}"')
+        .replace('"./stock_chart.js"', f'"./stock_chart.js?v={version}"')
+    )
+    return Response(text, media_type="text/javascript", headers=NO_CACHE)
+
+
+@app.get("/static/stock_chart.js", include_in_schema=False)
+def stock_chart_module() -> Response:
+    """Keep stock_chart.js imports aligned with the current asset stamp."""
+    source = FRONTEND_DIR / "stock_chart.js"
+    if not source.is_file():
+        raise HTTPException(status_code=404, detail="frontend/stock_chart.js is missing")
     text = source.read_text(encoding="utf-8").replace(
         '"./charts.js"', f'"./charts.js?v={_asset_version()}"'
     )

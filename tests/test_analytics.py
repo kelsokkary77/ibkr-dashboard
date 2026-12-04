@@ -1,3 +1,5 @@
+from datetime import date
+
 import pytest
 
 from backend import analytics
@@ -173,3 +175,134 @@ def test_build_dashboard_exposes_every_section_the_ui_reads():
         "summary", "positions", "cash", "trades", "allocation",
         "concentration", "movers", "nav", "activity", "warnings",
     } <= set(payload)
+
+
+# ------------------------------------------------------------- holding trades
+
+
+def test_holding_trade_summary_exact_in_window_with_partial_sell():
+    trades = [
+        Trade(trade_date="2026-03-10", symbol="NVDA", side="BUY", quantity=10, price=100.0),
+        Trade(trade_date="2026-05-01", symbol="NVDA", side="SELL", quantity=-4, price=120.0),
+        Trade(trade_date="2026-06-15", symbol="NVDA", side="BUY", quantity=6, price=130.0),
+    ]
+    res = analytics.holding_trade_summary("NVDA", 12.0, trades, today=date(2026, 11, 30))
+    hp = res["holding_period"]
+    assert hp["exact"] is True
+    assert hp["held_since"] == "2026-03-10"
+    assert hp["held_days"] == (date(2026, 11, 30) - date(2026, 3, 10)).days
+    assert hp["last_buy_date"] == "2026-06-15"
+    assert hp["buy_count"] == 2
+    assert hp["sell_count"] == 1
+    assert [t["trade_date"] for t in res["trades"]] == ["2026-06-15", "2026-05-01", "2026-03-10"]
+
+
+def test_holding_trade_summary_zero_trades_falls_back_to_window_start():
+    trades = [
+        Trade(trade_date="2026-01-02", symbol="OTHER", side="BUY", quantity=5, price=10.0),
+    ]
+    res = analytics.holding_trade_summary("ASML", 25.0, trades, today=date(2026, 11, 30))
+    hp = res["holding_period"]
+    assert hp["exact"] is False
+    assert hp["held_since"] == "2026-01-02"
+    assert hp["earliest_window_date"] == "2026-01-02"
+    assert hp["last_buy_date"] is None
+    assert res["markers"] == []
+
+
+def test_holding_trade_summary_pre_window_with_adds_stays_inexact():
+    trades = [
+        Trade(trade_date="2026-01-02", symbol="OTHER", side="BUY", quantity=1, price=10.0),
+        Trade(trade_date="2026-04-10", symbol="ARM", side="BUY", quantity=5, price=140.0),
+    ]
+    res = analytics.holding_trade_summary("ARM", 15.0, trades, today=date(2026, 11, 30))
+    hp = res["holding_period"]
+    assert hp["exact"] is False
+    assert hp["held_since"] == "2026-01-02"
+    assert hp["last_buy_date"] == "2026-04-10"
+
+
+def test_holding_trade_summary_detects_close_and_rebuy_of_pre_window_holding():
+    trades = [
+        Trade(trade_date="2026-01-02", symbol="OTHER", side="BUY", quantity=1, price=10.0),
+        Trade(trade_date="2026-02-10", symbol="TSM", side="SELL", quantity=-12, price=200.0),
+        Trade(trade_date="2026-05-14", symbol="TSM", side="SELL", quantity=-10, price=210.0),
+        Trade(trade_date="2026-07-29", symbol="TSM", side="BUY", quantity=5, price=379.8),
+        Trade(trade_date="2026-11-06", symbol="TSM", side="BUY", quantity=3, price=375.0),
+    ]
+    res = analytics.holding_trade_summary("TSM", 8.0, trades, today=date(2026, 11, 30))
+    hp = res["holding_period"]
+    assert hp["exact"] is True
+    assert hp["held_since"] == "2026-07-29"
+    assert hp["last_buy_date"] == "2026-11-06"
+
+
+def test_holding_trade_summary_split_adjusts_markers_and_reconciles_quantity():
+    trades = [
+        Trade(trade_date="2026-03-01", symbol="KXIAY", side="BUY", quantity=20, price=60.0),
+        Trade(trade_date="2026-06-01", symbol="KXIAY", side="BUY", quantity=37, price=45.0),
+    ]
+    splits = [{"as_of": "2026-07-15", "numerator": 3.0, "denominator": 1.0, "ratio": 3.0}]
+    res = analytics.holding_trade_summary("KXIAY", 171.0, trades, splits=splits, today=date(2026, 11, 30))
+    hp = res["holding_period"]
+    assert hp["exact"] is True
+    assert hp["held_since"] == "2026-03-01"
+    assert res["markers"][0]["quantity"] == pytest.approx(60.0)
+    assert res["markers"][0]["raw_quantity"] == pytest.approx(20.0)
+    assert res["markers"][0]["avg_price"] == pytest.approx(20.0)
+    assert res["markers"][0]["raw_avg_price"] == pytest.approx(60.0)
+    assert res["markers"][0]["split_adjusted"] is True
+    # Raw trade fields stay untouched in trades table while adj_* carry split-adjusted numbers.
+    assert res["trades"][-1]["quantity"] == 20.0
+    assert res["trades"][-1]["price"] == 60.0
+    assert res["trades"][-1]["adj_price"] == pytest.approx(20.0)
+
+
+def test_holding_trade_summary_aggregates_same_day_same_side_fills():
+    trades = [
+        Trade(trade_date="2026-08-01", symbol="MU", side="BUY", quantity=10, price=100.0),
+        Trade(trade_date="2026-08-01", symbol="MU", side="BUY", quantity=30, price=120.0),
+    ]
+    res = analytics.holding_trade_summary("MU", 40.0, trades, today=date(2026, 11, 30))
+    assert len(res["markers"]) == 1
+    m = res["markers"][0]
+    assert m["quantity"] == 40.0
+    assert m["avg_price"] == pytest.approx(115.0)
+    assert m["count"] == 2
+
+
+# --------------------------------------------------------------- ma status
+
+
+def test_compute_ma_status_detects_below_50_and_200_ma():
+    # 200 bars: first 150 at 100.0, last 50 at 120.0 -> SMA50=120.0, SMA200=105.0
+    bars = [
+        {"as_of": f"2026-01-{i + 1:02d}", "close": 100.0 if i < 150 else 120.0}
+        for i in range(200)
+    ]
+    res_below_both = analytics.compute_ma_status(bars, current_price=102.0)
+    assert res_below_both["sma50"] == pytest.approx(120.0)
+    assert res_below_both["sma200"] == pytest.approx(105.0)
+    assert res_below_both["below_sma50"] is True
+    assert res_below_both["below_sma200"] is True
+    assert res_below_both["vs_sma50_pct"] == pytest.approx(-15.0)
+    assert res_below_both["vs_sma200_pct"] == pytest.approx((102.0 / 105.0 - 1.0) * 100.0, abs=0.01)
+
+    res_below_50_only = analytics.compute_ma_status(bars, current_price=110.0)
+    assert res_below_50_only["below_sma50"] is True
+    assert res_below_50_only["below_sma200"] is False
+
+
+def test_compute_ma_status_handles_short_history_without_crashing():
+    short = [{"as_of": f"2026-01-{i + 1:02d}", "close": 50.0} for i in range(30)]
+    r_short = analytics.compute_ma_status(short)
+    assert r_short["sma50"] is None and r_short["sma200"] is None
+    assert r_short["below_sma50"] is None and r_short["below_sma200"] is None
+    assert r_short["bars_count"] == 30
+
+    mid = [{"as_of": f"2026-01-{i + 1:02d}", "close": 50.0} for i in range(80)]
+    r_mid = analytics.compute_ma_status(mid, current_price=45.0)
+    assert r_mid["sma50"] == pytest.approx(50.0)
+    assert r_mid["sma200"] is None
+    assert r_mid["below_sma50"] is True
+    assert r_mid["below_sma200"] is None

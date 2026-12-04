@@ -125,3 +125,54 @@ def test_benchmark_earliest_and_last_fetched_are_tracked(store):
     )
     assert store.benchmark_earliest("SPY") == "2026-01-01"
     assert store.benchmark_last_fetched("SPY") is not None
+
+
+# ------------------------------------------------------------------ ohlcv
+
+
+def test_ohlcv_series_round_trips_sorted_and_upserts(store):
+    store.save_ohlcv_series(
+        "NVDA",
+        [
+            {"as_of": "2026-01-02", "open": 100.0, "high": 105.0, "low": 99.0, "close": 104.0, "volume": 1000},
+            {"as_of": "2026-01-01", "open": 98.0, "high": 101.0, "low": 97.0, "close": 100.0, "volume": 900},
+        ],
+        currency="USD",
+    )
+    store.save_ohlcv_series(
+        "NVDA",
+        [
+            {"as_of": "2026-01-02", "open": 100.0, "high": 106.0, "low": 99.0, "close": 105.5, "volume": 1200},
+        ],
+        currency="USD",
+    )
+    series = store.ohlcv_series("NVDA")
+    assert [b["as_of"] for b in series] == ["2026-01-01", "2026-01-02"]
+    assert series[1]["close"] == 105.5
+    assert series[1]["volume"] == 1200.0
+    assert store.ohlcv_earliest("NVDA") == "2026-01-01"
+    assert store.ohlcv_last_fetched("NVDA") is not None
+
+
+def test_ohlcv_splits_replace_existing_rows_for_ticker(store):
+    store.save_ohlcv_splits(
+        "KXIAY",
+        [{"as_of": "2024-01-01", "numerator": 2, "denominator": 1, "ratio": 2.0}],
+    )
+    store.save_ohlcv_splits(
+        "KXIAY",
+        [{"as_of": "2026-07-15", "numerator": 3, "denominator": 1, "ratio": 3.0}],
+    )
+    assert store.ohlcv_splits("KXIAY") == [
+        {"as_of": "2026-07-15", "numerator": 3.0, "denominator": 1.0, "ratio": 3.0}
+    ]
+
+
+def test_ohlcv_symbol_map_stores_success_and_failure(store):
+    store.save_ohlcv_symbol("smh", "SMH.L", currency="USD", ok=True)
+    row = store.ohlcv_symbol("SMH")
+    assert row is not None and row["ticker"] == "SMH.L" and row["ok"] == 1
+
+    store.save_ohlcv_symbol("BAD", "", ok=False, message="not found")
+    bad = store.ohlcv_symbol("BAD")
+    assert bad is not None and bad["ok"] == 0 and bad["message"] == "not found"

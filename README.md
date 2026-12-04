@@ -33,7 +33,7 @@ Every chart has a **Table** toggle, so no number is reachable only through color
 
 ## Stock Scorecard verdicts (optional)
 
-If the [Stock Scorecard](../stock-scorecard) app is running on this machine, the
+If the Stock Scorecard app (`https://stock-scorecard.mooo.com` by default, configurable via `SCORECARD_URL` / `SCORECARD_TOKEN`) is reachable, the
 dashboard also shows what that app makes of each stock you hold: its verdict
 (Attractive, Fair, Hold, Stretched, Overpriced, Avoid...), how far the price sits
 from the app's own estimate of value, a quality score, the Sharia screen, whether

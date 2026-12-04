@@ -1,6 +1,15 @@
-// The server rewrites this specifier to ./charts.js?v=<build> on the way out,
-// so the charts module can never be served from an older cache than this file.
+// The server rewrites these specifiers to ?v=<build> on the way out,
+// so the modules can never be served from an older cache than this file.
 import { fmt, lineChart, multiLineChart, barsH, barsV, divergingBarsV, donutChart, groupedBarsV, teardown } from "./charts.js";
+import { initZakat, onZakatTabHidden, onZakatTabShown, refreshZakatIfLoaded } from "./zakat.js";
+import {
+  initChartsTab,
+  onChartsTabHidden,
+  onChartsTabShown,
+  openHoldingChart,
+  refreshChartsIfLoaded,
+  syncChartsData,
+} from "./charts_tab.js";
 
 const state = {
   data: null,
@@ -107,7 +116,16 @@ async function loadDashboard({ refresh = false } = {}) {
     liveGoodAt = null;
     clearError();
     render();
+    syncChartsData(state.data, state.scorecard);
     startLivePolling();
+    if (!$("#panel-zakat")?.hidden) {
+      onZakatTabShown();
+    } else if (refresh) {
+      refreshZakatIfLoaded();
+    }
+    if (refresh) {
+      refreshChartsIfLoaded();
+    }
   } catch (err) {
     showError(`Could not reach the dashboard server: ${err.message}`);
   } finally {
@@ -197,6 +215,7 @@ async function pullLive() {
   }
   repaintLive();
   renderLiveChip(body.live);
+  syncChartsData(state.data, state.scorecard);
 }
 
 /* Everything that reads positions, and nothing that reads history. */
@@ -1027,6 +1046,8 @@ function openGroupDrilldown(dim, row) {
   $("#drilldown-title").textContent = row.label;
   // A group is not one stock, so the scorecard block has nothing to show.
   state.drilldownTicker = null;
+  const chartBtn = $("#drilldown-open-chart");
+  if (chartBtn) chartBtn.hidden = true;
   renderDrilldownScorecard(null);
 
   // The performance line is tied to a real allocation group; a cash-only
@@ -1153,6 +1174,8 @@ function closeGroupDrilldown() {
   state.drilldown = null;
   state.drilldownTicker = null;
   state.perfRequest += 1;
+  const chartBtn = $("#drilldown-open-chart");
+  if (chartBtn) chartBtn.hidden = true;
   renderGroupPerformance();
   renderDrilldownScorecard(null);
 }
@@ -1169,6 +1192,8 @@ function openPositionListDrilldown(title, subtitle, rows) {
   // Not an allocation group: there is nothing to reprice, so no chart.
   state.drilldown = null;
   state.drilldownTicker = null;
+  const chartBtn = $("#drilldown-open-chart");
+  if (chartBtn) chartBtn.hidden = true;
   renderGroupPerformance();
   renderDrilldownScorecard(null);
 
@@ -1228,6 +1253,8 @@ function openHoldingDrilldown(symbol) {
   </div>`;
 
   renderDrilldownScorecard(symbol);
+  const chartBtn = $("#drilldown-open-chart");
+  if (chartBtn) chartBtn.hidden = false;
   overlay.hidden = false;
 }
 
@@ -1382,7 +1409,12 @@ function renderPositionsTable(d) {
   $$("#positions-table .holding-link").forEach((btn) => {
     btn.addEventListener("click", () => openHoldingDrilldown(btn.dataset.symbol));
   });
+  $$("#positions-table .holding-chart-btn").forEach((btn) => {
+    btn.addEventListener("click", () => openHoldingChart(btn.dataset.chartSymbol));
+  });
 }
+
+const CHART_ICON_SVG = `<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M4 3v10M4 5.5v5"/><rect x="2.5" y="5.5" width="3" height="5" fill="currentColor" stroke="none"/><path d="M11.5 2.5v11"/><rect x="10" y="4.5" width="3" height="5.5" fill="currentColor" stroke="none"/></svg>`;
 
 function cell(row, col) {
   const value = row[col.key];
@@ -1407,7 +1439,8 @@ function cell(row, col) {
       return scorecardCell(row);
     default: {
       if (col.key === "symbol") {
-        return `<td class="sym"><button type="button" class="holding-link" data-symbol="${escapeHtml(value ?? "")}" title="Open ${escapeHtml(value ?? "")}">${escapeHtml(value ?? "")}</button></td>`;
+        const sym = escapeHtml(value ?? "");
+        return `<td class="sym"><span class="sym-cell"><button type="button" class="holding-link" data-symbol="${sym}" title="Open ${sym}">${sym}</button><button type="button" class="holding-chart-btn" data-chart-symbol="${sym}" title="Open chart for ${sym}" aria-label="Open chart for ${sym}">${CHART_ICON_SVG}</button></span></td>`;
       }
       const cls = col.cls || "";
       return `<td class="${cls}" title="${escapeHtml(value ?? "")}">${escapeHtml(value ?? "")}</td>`;
@@ -1421,7 +1454,7 @@ function cell(row, col) {
    API. Everything below is an optional layer: a missing reply, an offline
    app or an empty items map must leave the rest of the dashboard untouched. */
 
-const SCORECARD_DEFAULT_URL = "http://localhost:8765";
+const SCORECARD_DEFAULT_URL = "https://stock-scorecard.mooo.com";
 const SCORECARD_POLL_MS = 3000;
 
 function scorecardUrl(value) {
@@ -1658,6 +1691,7 @@ function renderScorecard() {
 
   const appUrl = scorecardUrl(sc.app_url) || SCORECARD_DEFAULT_URL;
   const status = sc.status || "running";
+  setScorecardRefreshBusy(status === "running");
 
   if (status === "backend-stale") {
     sub.textContent = "";
@@ -1803,6 +1837,8 @@ async function loadScorecard() {
       renderScorecard();
       renderDrilldownScorecard(state.drilldownTicker);
       syncScorecardPoll();
+      refreshZakatIfLoaded();
+      syncChartsData(state.data, state.scorecard);
     }
   }
 }
@@ -1867,7 +1903,6 @@ async function refreshScorecard() {
        the calm offline notice rather than an error. */
   }
   state.scorecardBusy = false;
-  setScorecardRefreshBusy(false);
   // The POST only queues the scan, so assume "running" and let the next GET
   // correct us: that guarantees polling resumes even if the previous view was
   // offline or still the already-finished snapshot.
@@ -1962,6 +1997,11 @@ function initControls() {
   $("#sync").addEventListener("click", () => loadDashboard({ refresh: true }));
 
   $("#drilldown-close").addEventListener("click", closeGroupDrilldown);
+  $("#drilldown-open-chart")?.addEventListener("click", () => {
+    const sym = state.drilldownTicker;
+    closeGroupDrilldown();
+    if (sym) openHoldingChart(sym);
+  });
   $("#drilldown-overlay").addEventListener("click", (event) => {
     if (event.target.id === "drilldown-overlay") closeGroupDrilldown();
   });
@@ -2033,9 +2073,100 @@ function initControls() {
   $("#scorecard-body").addEventListener("click", (event) => {
     if (event.target.closest("[data-scorecard-refresh]")) refreshScorecard();
   });
+
+  initTabs();
+}
+
+function parseHash() {
+  const hash = window.location.hash || "";
+  if (hash === "#zakat") return { tab: "zakat", symbol: "" };
+  if (hash === "#charts" || hash.startsWith("#charts/")) {
+    const rawSym = hash.startsWith("#charts/") ? hash.slice(8) : "";
+    try {
+      return { tab: "charts", symbol: decodeURIComponent(rawSym) };
+    } catch {
+      return { tab: "charts", symbol: rawSym };
+    }
+  }
+  return { tab: "portfolio", symbol: "" };
+}
+
+function setActiveTab(tab, { pushHash = true, load = true, chartSymbol = "" } = {}) {
+  const target = tab === "zakat" ? "zakat" : tab === "charts" ? "charts" : "portfolio";
+  $$("[data-tab]").forEach((btn) => {
+    const active = btn.dataset.tab === target;
+    btn.setAttribute("aria-selected", String(active));
+    btn.tabIndex = active ? 0 : -1;
+  });
+  $("#panel-portfolio").hidden = target !== "portfolio";
+  $("#panel-charts").hidden = target !== "charts";
+  $("#panel-zakat").hidden = target !== "zakat";
+  writeStored("ibkr.activeTab", target);
+
+  if (pushHash) {
+    const nextHash =
+      target === "zakat"
+        ? "#zakat"
+        : target === "charts"
+          ? chartSymbol
+            ? `#charts/${encodeURIComponent(chartSymbol)}`
+            : "#charts"
+          : "";
+    if (window.location.hash !== nextHash) {
+      history.replaceState(null, "", nextHash || window.location.pathname + window.location.search);
+    }
+  }
+
+  if (target === "zakat") {
+    onChartsTabHidden();
+    if (load) onZakatTabShown();
+  } else if (target === "charts") {
+    onZakatTabHidden();
+    onChartsTabShown(chartSymbol);
+  } else {
+    onZakatTabHidden();
+    onChartsTabHidden();
+    if (state.data) render();
+  }
+}
+
+function initTabs() {
+  const tabs = $$("[data-tab]");
+  tabs.forEach((btn, idx) => {
+    btn.addEventListener("click", () => setActiveTab(btn.dataset.tab));
+    btn.addEventListener("keydown", (event) => {
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+      event.preventDefault();
+      const next = tabs[(idx + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length];
+      next.focus();
+      setActiveTab(next.dataset.tab);
+    });
+  });
+
+  window.addEventListener("hashchange", () => {
+    const parsed = parseHash();
+    setActiveTab(parsed.tab, { pushHash: false, chartSymbol: parsed.symbol });
+  });
+
+  const parsedHash = parseHash();
+  const initialTab = window.location.hash
+    ? parsedHash.tab
+    : readStored("ibkr.activeTab", "portfolio");
+  setActiveTab(initialTab, {
+    pushHash: false,
+    load: false,
+    chartSymbol: parsedHash.symbol,
+  });
 }
 
 initTheme();
+initZakat();
+initChartsTab({
+  scorecardItemFor,
+  verdictChipHtml,
+  scorecardUrl,
+  activateChartsTab: (symbol) => setActiveTab("charts", { chartSymbol: symbol }),
+});
 initControls();
 loadScorecard();
 loadDashboard();
